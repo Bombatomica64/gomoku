@@ -24,6 +24,44 @@ pub const RAYS: [isize; 8] = [
 ];
 
 pub type Pos = u16;
+
+const BS_WORDS: usize = (SIZE + 63) / 64;
+
+/// Set of board cells (bit per padded index).
+#[derive(Clone, Copy, Default)]
+pub struct Bitset([u64; BS_WORDS]);
+
+impl Bitset {
+    #[inline(always)]
+    pub fn set(&mut self, i: usize) {
+        self.0[i >> 6] |= 1 << (i & 63);
+    }
+    #[inline(always)]
+    pub fn clear(&mut self, i: usize) {
+        self.0[i >> 6] &= !(1 << (i & 63));
+    }
+    #[inline(always)]
+    pub fn get(&self, i: usize) -> bool {
+        self.0[i >> 6] >> (i & 63) & 1 != 0
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.iter().all(|&w| w == 0)
+    }
+    /// Iterate set cells in increasing order.
+    pub fn iter(&self) -> impl Iterator<Item = Pos> + '_ {
+        self.0.iter().enumerate().flat_map(|(wi, &w)| {
+            let mut w = w;
+            std::iter::from_fn(move || {
+                if w == 0 {
+                    return None;
+                }
+                let b = w.trailing_zeros() as usize;
+                w &= w - 1;
+                Some((wi * 64 + b) as Pos)
+            })
+        })
+    }
+}
 pub const NO_POS: Pos = 0;
 
 pub const BLACK: u8 = 0;
@@ -99,9 +137,9 @@ impl Default for CellWeights {
     fn default() -> Self {
         CellWeights {
             //   -  B1 F1  B2  F2  B3  F3   B4   F4   F5
-            pat: [0, 1, 3, 5, 14, 18, 50, 60, 240, 900],
+            pat: [0, 1, 3, 5, 14, 18, 50, 60, 120, 300],
             //   none F2 B3 F2x2 B3+ F3 F3+ F3x2 B4  B4+ B4F3 F4   FIVE
-            p4: [0, 0, 0, 10, 10, 0, 40, 120, 0, 40, 400, 1500, 2000],
+            p4: [0, 0, 0, 10, 10, 0, 40, 120, 0, 40, 200, 300, 300],
         }
     }
 }
@@ -174,6 +212,12 @@ pub struct Board {
     /// 0, or 1 + player whose five on the board can still be broken by capture.
     pub pending: u8,
     pub stones: u16,
+    /// Stones of each colour.
+    pub stone_set: [Bitset; 2],
+    /// Empty cells where the player would make a four or better (P4 >= B4).
+    pub four_set: [Bitset; 2],
+    /// Empty cells where the player would make five.
+    pub five_set: [Bitset; 2],
     stack: Vec<Undo>,
     weights: CellWeights,
 }
@@ -200,6 +244,9 @@ impl Board {
             hash: 0,
             pending: 0,
             stones: 0,
+            stone_set: [Bitset::default(); 2],
+            four_set: [Bitset::default(); 2],
+            five_set: [Bitset::default(); 2],
             stack: Vec::with_capacity(512),
             weights,
         };
@@ -236,6 +283,19 @@ impl Board {
         self.weights
     }
 
+    /// Change the evaluation weights, recomputing all per-cell values.
+    pub fn set_weights(&mut self, w: CellWeights) {
+        if w.pat == self.weights.pat && w.p4 == self.weights.p4 {
+            return;
+        }
+        self.weights = w;
+        for p in all_positions() {
+            if self.cells[p as usize] == EMPTY {
+                self.refresh_cell(p as usize);
+            }
+        }
+    }
+
     #[inline(always)]
     fn refresh_pat(&mut self, c: usize, d: usize) -> bool {
         let t = tables();
@@ -264,6 +324,16 @@ impl Board {
                 self.p4count[p][old as usize] -= 1;
                 self.p4count[p][code as usize] += 1;
                 self.p4[p][c] = code;
+                if code >= P4_B4 {
+                    self.four_set[p].set(c);
+                } else {
+                    self.four_set[p].clear(c);
+                }
+                if code == P4_FIVE {
+                    self.five_set[p].set(c);
+                } else {
+                    self.five_set[p].clear(c);
+                }
             }
             self.eval_sum[p] += v - self.val[p][c];
             self.val[p][c] = v;
@@ -275,6 +345,8 @@ impl Board {
             let old = self.p4[p][c];
             self.p4count[p][old as usize] -= 1;
             self.p4[p][c] = 0;
+            self.four_set[p].clear(c);
+            self.five_set[p].clear(c);
             self.eval_sum[p] -= self.val[p][c];
             self.val[p][c] = 0;
             self.pat[p][c] = [0; 4];
@@ -300,6 +372,12 @@ impl Board {
             self.stones += 1;
         }
         self.cells[s] = code;
+        if old != EMPTY {
+            self.stone_set[(old - 1) as usize].clear(s);
+        }
+        if code != EMPTY {
+            self.stone_set[(code - 1) as usize].set(s);
+        }
         let diff = (old ^ code) as u16;
         for d in 0..4 {
             let off = DIR[d];
@@ -426,11 +504,8 @@ impl Board {
         }
         let me = stone(attacker);
         let op = stone(1 - attacker);
-        for p in all_positions() {
+        for p in self.stone_set[(1 - attacker) as usize].iter() {
             let s = p as isize;
-            if self.cells[s as usize] != op {
-                continue;
-            }
             for &d in &DIR {
                 if self.cells[(s + d) as usize] != op {
                     continue;
@@ -686,6 +761,11 @@ mod tests {
         assert_eq!(fresh.keys[..], b.keys[..]);
         assert_eq!(fresh.eval_sum, b.eval_sum);
         assert_eq!(fresh.p4count, b.p4count);
+        for pl in 0..2 {
+            assert_eq!(fresh.stone_set[pl].0, b.stone_set[pl].0);
+            assert_eq!(fresh.four_set[pl].0, b.four_set[pl].0);
+            assert_eq!(fresh.five_set[pl].0, b.five_set[pl].0);
+        }
         for p in all_positions() {
             assert_eq!(fresh.near[p as usize], b.near[p as usize]);
             assert_eq!(fresh.p4[0][p as usize], b.p4[0][p as usize]);
@@ -805,5 +885,62 @@ mod tests {
             }
         }
         check_consistency(&b);
+    }
+
+    #[test]
+    fn subject_double_three_example() {
+        // Appendix VI.2: red at (1,1),(2,2) diagonal and (5,4),(6,4) horizontal;
+        // playing a=(4,4) makes two free threes. A blue stone at b=(3,4) makes it legal.
+        let o = 5; // shift away from the edge
+        let mut b = Board::new(Rules::SUBJECT);
+        play(&mut b, &[(1 + o, 1 + o), (18, 0), (2 + o, 2 + o), (18, 2), (5 + o, 4 + o), (18, 4), (6 + o, 4 + o), (18, 6)]);
+        assert!(!b.is_legal(pos(4 + o, 4 + o), BLACK));
+        let mut b = Board::new(Rules::SUBJECT);
+        play(&mut b, &[(1 + o, 1 + o), (3 + o, 4 + o), (2 + o, 2 + o), (18, 2), (5 + o, 4 + o), (18, 4), (6 + o, 4 + o), (18, 6)]);
+        assert!(b.is_legal(pos(4 + o, 4 + o), BLACK));
+    }
+
+    #[test]
+    fn double_three_allowed_when_capturing() {
+        // Same double-three shape as above, but the move also captures a white pair.
+        let o = 5;
+        let mut b = Board::new(Rules::SUBJECT);
+        // black flank at (4+o, 7+o); white pair (4+o,5+o),(4+o,6+o) below a=(4+o,4+o)
+        play(
+            &mut b,
+            &[(1 + o, 1 + o), (4 + o, 5 + o), (2 + o, 2 + o), (4 + o, 6 + o), (5 + o, 4 + o), (18, 4), (6 + o, 4 + o), (18, 6), (4 + o, 7 + o), (18, 8)],
+        );
+        assert!(b.free_three_count(pos(4 + o, 4 + o), BLACK) >= 2);
+        assert!(b.is_legal(pos(4 + o, 4 + o), BLACK));
+        b.make(pos(4 + o, 4 + o));
+        assert_eq!(b.captures[BLACK as usize], 1);
+    }
+
+    #[test]
+    fn breaking_five_by_fifth_capture() {
+        // Black makes an unbreakable five but White has 4 pairs and can capture
+        // one more anywhere: the game continues and White wins by capture.
+        let mut b = Board::new(Rules::SUBJECT);
+        b.captures[WHITE as usize] = 4;
+        play(
+            &mut b,
+            &[(0, 10), (12, 12), (1, 10), (15, 14), (2, 10), (16, 15), (3, 10), (17, 16), (13, 13), (18, 18), (14, 13)],
+        );
+        // black pair (13,13),(14,13): white at (12,13)? place white flank at (15,13) needs (12,13).
+        assert_eq!(b.pending, 0);
+        let st = b.make(pos(15, 13));
+        assert_eq!(st, Status::Ongoing);
+        let st = b.make(pos(4, 10)); // black five
+        assert_eq!(st, Status::Ongoing, "five must be pending: white can capture its 5th pair");
+        assert_eq!(b.pending, BLACK + 1);
+        assert_eq!(b.make(pos(12, 13)), Status::Win(WHITE, WinKind::Capture));
+    }
+
+    #[test]
+    fn freestyle_rules_have_no_captures() {
+        let mut b = Board::new(Rules::FREESTYLE);
+        play(&mut b, &[(0, 0), (1, 1), (10, 10), (2, 2), (3, 3)]);
+        assert_eq!(b.captures, [0, 0]);
+        assert_eq!(b.at(pos(1, 1)), stone(WHITE));
     }
 }

@@ -13,13 +13,23 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let rules = if args.iter().any(|a| a == "--freestyle") { Rules::FREESTYLE } else { Rules::SUBJECT };
     if args.iter().any(|a| a == "--bench") {
-        cli::bench(arg_val(&args, "--time", 450));
+        cli::bench(arg_val(&args, "--time", 450), &arg_val(&args, "--p", String::new()));
     } else if args.iter().any(|a| a == "--selfplay") {
         cli::selfplay(
             arg_val(&args, "--games", 2),
             arg_val(&args, "--time", 450),
             rules,
             args.iter().any(|a| a == "-v"),
+        );
+    } else if args.iter().any(|a| a == "--arena") {
+        cli::arena(
+            &arg_val(&args, "--a", String::new()),
+            &arg_val(&args, "--b", String::new()),
+            arg_val(&args, "--pairs", 10),
+            arg_val(&args, "--time", 300),
+            arg_val(&args, "--jobs", 6),
+            rules,
+            arg_val(&args, "--seed", 1),
         );
     } else if args.iter().any(|a| a == "--pbrain") {
         cli::pbrain(rules);

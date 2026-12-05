@@ -5,9 +5,13 @@ use crate::board::*;
 use crate::search::*;
 use std::io::{BufRead, Write};
 
-pub fn bench(time_ms: u64) {
+pub fn bench(time_ms: u64, spec: &str) {
     let mut params = Params::default();
     params.time_ms = time_ms;
+    if let Err(e) = params.apply(spec) {
+        eprintln!("{e}");
+        return;
+    }
     // A few middle-game positions reached by fixed move sequences.
     let games: [&[(usize, usize)]; 4] = [
         &[(9, 9), (10, 10), (9, 10), (10, 9), (8, 11), (11, 8)],
@@ -26,7 +30,11 @@ pub fn bench(time_ms: u64) {
             b.make(pos(x, y));
         }
         let mut s = Searcher::new(b, params.clone());
-        let r = s.search(|_| {});
+        let r = s.search(|it| {
+            if std::env::var("BENCH_ITERS").is_ok() {
+                println!("   d{:2} {:>8} nodes {:>4}ms {}", it.depth, it.nodes, it.time_ms, score_str(it.score))
+            }
+        });
         total_ms += r.time_ms;
         total_depth += r.depth;
         println!(
@@ -222,4 +230,142 @@ pub fn pbrain(rules: Rules) {
         }
         let _ = out.flush();
     }
+}
+
+/// A/B match between two parameter sets under the given rules.
+/// Every random opening is played twice with colours swapped.
+pub fn arena(a_spec: &str, b_spec: &str, pairs: usize, time_ms: u64, jobs: usize, rules: Rules, seed: u64) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    let mut pa = Params::default();
+    let mut pb = Params::default();
+    pa.time_ms = time_ms;
+    pb.time_ms = time_ms;
+    pa.tt_bits = 20;
+    pb.tt_bits = 20;
+    if let Err(e) = pa.apply(a_spec).and_then(|_| pb.apply(b_spec)) {
+        eprintln!("{e}");
+        return;
+    }
+    // openings
+    let mut r = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut rnd = move || {
+        r ^= r << 13;
+        r ^= r >> 7;
+        r ^= r << 17;
+        r
+    };
+    let mut openings = Vec::new();
+    while openings.len() < pairs {
+        let mut b = Board::new(rules);
+        let n = 2 + (rnd() % 3) as usize;
+        let mut ok = true;
+        for i in 0..n {
+            let p = if i == 0 { pos(9, 9) } else { pos(7 + (rnd() % 5) as usize, 7 + (rnd() % 5) as usize) };
+            if !b.is_legal(p, b.side) || b.make(p) != Status::Ongoing {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            openings.push(b.history());
+        }
+    }
+    let tasks: Vec<(usize, bool)> = (0..pairs).flat_map(|i| [(i, true), (i, false)]).collect();
+    let next = Arc::new(AtomicUsize::new(0));
+    let results = Arc::new(Mutex::new((0.0f64, 0usize, 0usize, 0usize, Vec::<u64>::new(), Vec::<i32>::new())));
+    let openings = Arc::new(openings);
+    let tasks = Arc::new(tasks);
+    let handles: Vec<_> = (0..jobs.max(1))
+        .map(|_| {
+            let (next, results, openings, tasks, pa, pb) =
+                (next.clone(), results.clone(), openings.clone(), tasks.clone(), pa.clone(), pb.clone());
+            std::thread::spawn(move || loop {
+                let i = next.fetch_add(1, Ordering::SeqCst);
+                if i >= tasks.len() {
+                    break;
+                }
+                let (oi, a_black) = tasks[i];
+                let mut b = Board::new(rules);
+                for &m in &openings[oi] {
+                    b.make(m);
+                }
+                // after the opening, "black" engine is the one owning the BLACK stones
+                let mut sa = Searcher::new(b.clone(), pa.clone());
+                let mut sb = Searcher::new(b.clone(), pb.clone());
+                let a_color = if a_black { BLACK } else { WHITE };
+                let mut a_times = Vec::new();
+                let mut a_depths = Vec::new();
+                let status = loop {
+                    let res = if b.side == a_color {
+                        sa.set_board(&b);
+                        let r = sa.search(|_| {});
+                        a_times.push(r.time_ms);
+                        a_depths.push(r.depth);
+                        r
+                    } else {
+                        sb.set_board(&b);
+                        sb.search(|_| {})
+                    };
+                    if res.best == NO_POS || !b.is_legal(res.best, b.side) {
+                        break Status::Win(1 - b.side, WinKind::Five);
+                    }
+                    let st = b.make(res.best);
+                    if st != Status::Ongoing {
+                        break st;
+                    }
+                };
+                let (pts, tag) = match status {
+                    Status::Win(p, k) => {
+                        if p == a_color {
+                            (1.0, format!("A wins ({:?})", k))
+                        } else {
+                            (0.0, format!("B wins ({:?})", k))
+                        }
+                    }
+                    _ => (0.5, "draw".to_string()),
+                };
+                let mut g = results.lock().unwrap();
+                g.0 += pts;
+                if pts == 1.0 {
+                    g.1 += 1
+                } else if pts == 0.0 {
+                    g.2 += 1
+                } else {
+                    g.3 += 1
+                }
+                g.4.extend(a_times);
+                g.5.extend(a_depths);
+                println!(
+                    "opening {:3} A={} {:16} moves {:3} caps {:?} | running A {}-{}-{}",
+                    oi,
+                    if a_black { "black" } else { "white" },
+                    tag,
+                    b.ply(),
+                    b.captures,
+                    g.1,
+                    g.2,
+                    g.3
+                );
+            })
+        })
+        .collect();
+    for h in handles {
+        let _ = h.join();
+    }
+    let g = results.lock().unwrap();
+    let n = (g.1 + g.2 + g.3) as f64;
+    let score = g.0 / n.max(1.0);
+    let elo = if score > 0.0 && score < 1.0 { -400.0 * (1.0 / score - 1.0).log10() } else { f64::NAN };
+    // standard error of the mean score -> elo error (approx)
+    let var = ((g.1 as f64) * (1.0 - score).powi(2) + (g.2 as f64) * score.powi(2) + (g.3 as f64) * (0.5 - score).powi(2)) / n.max(1.0);
+    let se = (var / n.max(1.0)).sqrt();
+    let elo_err = 400.0 / std::f64::consts::LN_10 * se / (score * (1.0 - score)).max(1e-6) * 1.96;
+    let avg_t = g.4.iter().sum::<u64>() as f64 / g.4.len().max(1) as f64;
+    let max_t = g.4.iter().max().copied().unwrap_or(0);
+    let avg_d = g.5.iter().sum::<i32>() as f64 / g.5.len().max(1) as f64;
+    println!(
+        "\nRESULT A {} - B {} - D {}  score {:.1}%  elo {:+.0} ±{:.0}  | A avg time {:.0}ms max {}ms avg depth {:.1}",
+        g.1, g.2, g.3, score * 100.0, elo, elo_err, avg_t, max_t, avg_d
+    );
 }
