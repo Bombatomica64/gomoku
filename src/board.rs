@@ -1,0 +1,809 @@
+//! Board state, game rules and incremental pattern bookkeeping.
+//!
+//! The 19x19 board is stored in a 27x27 array with a 4-cell wall border so that
+//! any lookup up to 4 cells away from a playable cell stays inside the array.
+
+use crate::pattern::*;
+
+pub const N: usize = 19;
+pub const PAD: usize = 4;
+pub const W: usize = N + 2 * PAD;
+pub const SIZE: usize = W * W;
+/// The 4 line directions: horizontal, vertical, diagonal, anti-diagonal.
+pub const DIR: [isize; 4] = [1, W as isize, W as isize + 1, W as isize - 1];
+/// All 8 rays (used for captures).
+pub const RAYS: [isize; 8] = [
+    1,
+    -1,
+    W as isize,
+    -(W as isize),
+    W as isize + 1,
+    -(W as isize + 1),
+    W as isize - 1,
+    -(W as isize - 1),
+];
+
+pub type Pos = u16;
+pub const NO_POS: Pos = 0;
+
+pub const BLACK: u8 = 0;
+pub const WHITE: u8 = 1;
+
+#[inline(always)]
+pub fn stone(p: u8) -> u8 {
+    p + 1
+}
+
+#[inline(always)]
+pub fn pos(x: usize, y: usize) -> Pos {
+    ((y + PAD) * W + x + PAD) as Pos
+}
+
+#[inline(always)]
+pub fn xy(p: Pos) -> (usize, usize) {
+    let p = p as usize;
+    (p % W - PAD, p / W - PAD)
+}
+
+pub fn pos_name(p: Pos) -> String {
+    if p == NO_POS {
+        return "--".into();
+    }
+    let (x, y) = xy(p);
+    // Go-style column letters skip 'I'
+    let col = b"ABCDEFGHJKLMNOPQRST"[x] as char;
+    format!("{}{}", col, N - y)
+}
+
+/// All 361 playable positions.
+pub fn all_positions() -> impl Iterator<Item = Pos> {
+    (0..N).flat_map(|y| (0..N).map(move |x| pos(x, y)))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rules {
+    /// Pente/Ninuki captures, 10 captured stones win, endgame-capture rule.
+    pub captures: bool,
+    /// Moves creating two free threes are forbidden (unless they capture).
+    pub no_double_three: bool,
+}
+
+impl Rules {
+    /// The rule set required by the subject.
+    pub const SUBJECT: Rules = Rules { captures: true, no_double_three: true };
+    /// Plain freestyle gomoku (5 or more wins), for testing against other engines.
+    pub const FREESTYLE: Rules = Rules { captures: false, no_double_three: false };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WinKind {
+    Five,
+    Capture,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    Ongoing,
+    Win(u8, WinKind),
+    Draw,
+}
+
+/// Evaluation weights that are maintained incrementally per cell.
+#[derive(Clone, Copy, Debug)]
+pub struct CellWeights {
+    pub pat: [i32; NPAT],
+    pub p4: [i32; NP4],
+}
+
+impl Default for CellWeights {
+    fn default() -> Self {
+        CellWeights {
+            //   -  B1 F1  B2  F2  B3  F3   B4   F4   F5
+            pat: [0, 1, 3, 5, 14, 18, 50, 60, 240, 900],
+            //   none F2 B3 F2x2 B3+ F3 F3+ F3x2 B4  B4+ B4F3 F4   FIVE
+            p4: [0, 0, 0, 10, 10, 0, 40, 120, 0, 40, 400, 1500, 2000],
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Undo {
+    pos: Pos,
+    caps: [Pos; 16],
+    ncap: u8,
+    prev_pending: u8,
+    prev_hash: u64,
+}
+
+const ZOBRIST_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
+
+struct Zobrist {
+    stone: [[u64; SIZE]; 2],
+    caps: [[u64; 8]; 2],
+    side: u64,
+    pending: [u64; 3],
+}
+
+fn zobrist() -> &'static Zobrist {
+    use std::sync::OnceLock;
+    static Z: OnceLock<Zobrist> = OnceLock::new();
+    Z.get_or_init(|| {
+        let mut s = ZOBRIST_SEED;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let mut z = Zobrist { stone: [[0; SIZE]; 2], caps: [[0; 8]; 2], side: 0, pending: [0; 3] };
+        for p in 0..2 {
+            for i in 0..SIZE {
+                z.stone[p][i] = next();
+            }
+            for c in 0..8 {
+                z.caps[p][c] = next();
+            }
+        }
+        z.side = next();
+        for i in 1..3 {
+            z.pending[i] = next();
+        }
+        z
+    })
+}
+
+#[derive(Clone)]
+pub struct Board {
+    pub rules: Rules,
+    pub cells: [u8; SIZE],
+    keys: [[u16; 4]; SIZE],
+    /// pat[player][cell][dir]: pattern `player` makes on line `dir` by playing `cell`
+    pub pat: [[[u8; 4]; SIZE]; 2],
+    /// Combined pattern code for each player and empty cell.
+    pub p4: [[u8; SIZE]; 2],
+    /// Number of empty cells holding each P4 code, per player.
+    pub p4count: [[u16; NP4]; 2],
+    val: [[i32; SIZE]; 2],
+    /// Sum of per-cell values per player (positional potential).
+    pub eval_sum: [i32; 2],
+    /// Number of stones within Chebyshev distance 2 of each cell.
+    pub near: [u8; SIZE],
+    pub captures: [u8; 2],
+    pub side: u8,
+    pub hash: u64,
+    /// 0, or 1 + player whose five on the board can still be broken by capture.
+    pub pending: u8,
+    pub stones: u16,
+    stack: Vec<Undo>,
+    weights: CellWeights,
+}
+
+impl Board {
+    pub fn new(rules: Rules) -> Board {
+        Self::with_weights(rules, CellWeights::default())
+    }
+
+    pub fn with_weights(rules: Rules, weights: CellWeights) -> Board {
+        let _ = tables();
+        let mut b = Board {
+            rules,
+            cells: [WALL; SIZE],
+            keys: [[0; 4]; SIZE],
+            pat: [[[0; 4]; SIZE]; 2],
+            p4: [[0; SIZE]; 2],
+            p4count: [[0; NP4]; 2],
+            val: [[0; SIZE]; 2],
+            eval_sum: [0; 2],
+            near: [0; SIZE],
+            captures: [0; 2],
+            side: BLACK,
+            hash: 0,
+            pending: 0,
+            stones: 0,
+            stack: Vec::with_capacity(512),
+            weights,
+        };
+        for p in all_positions() {
+            b.cells[p as usize] = EMPTY;
+        }
+        for c in 0..SIZE {
+            for d in 0..4 {
+                let mut key = 0u16;
+                for i in -4isize..=4 {
+                    if i == 0 {
+                        continue;
+                    }
+                    let n = c as isize + i * DIR[d];
+                    let v = if n < 0 || n >= SIZE as isize { WALL } else { b.cells[n as usize] };
+                    key |= (v as u16) << (2 * slot(i));
+                }
+                b.keys[c][d] = key;
+            }
+        }
+        b.p4count = [[0; NP4]; 2];
+        for p in all_positions() {
+            b.p4count[0][0] += 1;
+            b.p4count[1][0] += 1;
+            for d in 0..4 {
+                b.refresh_pat(p as usize, d);
+            }
+            b.refresh_cell(p as usize);
+        }
+        b
+    }
+
+    pub fn weights(&self) -> CellWeights {
+        self.weights
+    }
+
+    #[inline(always)]
+    fn refresh_pat(&mut self, c: usize, d: usize) -> bool {
+        let t = tables();
+        let k = self.keys[c][d] as usize;
+        let a = t.pattern[0][k];
+        let b = t.pattern[1][k];
+        let changed = self.pat[0][c][d] != a || self.pat[1][c][d] != b;
+        self.pat[0][c][d] = a;
+        self.pat[1][c][d] = b;
+        changed
+    }
+
+    #[inline(always)]
+    fn refresh_cell(&mut self, c: usize) {
+        let t = tables();
+        for p in 0..2 {
+            let pt = self.pat[p][c];
+            let code = t.combo[combo_index(pt)];
+            let v = self.weights.p4[code as usize]
+                + self.weights.pat[pt[0] as usize]
+                + self.weights.pat[pt[1] as usize]
+                + self.weights.pat[pt[2] as usize]
+                + self.weights.pat[pt[3] as usize];
+            let old = self.p4[p][c];
+            if old != code {
+                self.p4count[p][old as usize] -= 1;
+                self.p4count[p][code as usize] += 1;
+                self.p4[p][c] = code;
+            }
+            self.eval_sum[p] += v - self.val[p][c];
+            self.val[p][c] = v;
+        }
+    }
+
+    fn clear_cell(&mut self, c: usize) {
+        for p in 0..2 {
+            let old = self.p4[p][c];
+            self.p4count[p][old as usize] -= 1;
+            self.p4[p][c] = 0;
+            self.eval_sum[p] -= self.val[p][c];
+            self.val[p][c] = 0;
+            self.pat[p][c] = [0; 4];
+        }
+    }
+
+    /// Change one cell (stone placed or removed) and update everything derived.
+    fn set_cell(&mut self, s: usize, code: u8) {
+        let old = self.cells[s];
+        debug_assert!(old != WALL);
+        if old == code {
+            return;
+        }
+        let z = zobrist();
+        if old != EMPTY {
+            self.hash ^= z.stone[(old - 1) as usize][s];
+        }
+        if code != EMPTY {
+            self.hash ^= z.stone[(code - 1) as usize][s];
+        }
+        if old == EMPTY {
+            self.clear_cell(s);
+            self.stones += 1;
+        }
+        self.cells[s] = code;
+        let diff = (old ^ code) as u16;
+        for d in 0..4 {
+            let off = DIR[d];
+            for k in 1..=4isize {
+                let c = (s as isize - k * off) as usize;
+                self.keys[c][d] ^= diff << (2 * slot(k));
+                if self.cells[c] == EMPTY && self.refresh_pat(c, d) {
+                    self.refresh_cell(c);
+                }
+                let c = (s as isize + k * off) as usize;
+                self.keys[c][d] ^= diff << (2 * slot(-k));
+                if self.cells[c] == EMPTY && self.refresh_pat(c, d) {
+                    self.refresh_cell(c);
+                }
+            }
+        }
+        if code == EMPTY {
+            self.stones -= 1;
+            self.p4count[0][0] += 1;
+            self.p4count[1][0] += 1;
+            for d in 0..4 {
+                self.refresh_pat(s, d);
+            }
+            self.refresh_cell(s);
+        }
+        if (old == EMPTY) != (code == EMPTY) {
+            let delta: i8 = if code == EMPTY { -1 } else { 1 };
+            for dy in -2isize..=2 {
+                for dx in -2isize..=2 {
+                    let c = (s as isize + dy * W as isize + dx) as usize;
+                    self.near[c] = (self.near[c] as i8 + delta) as u8;
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn at(&self, p: Pos) -> u8 {
+        self.cells[p as usize]
+    }
+
+    #[inline(always)]
+    pub fn key(&self, p: Pos, d: usize) -> u16 {
+        self.keys[p as usize][d]
+    }
+
+    /// Would `player` playing at `s` capture at least one pair?
+    #[inline]
+    pub fn captures_at(&self, s: Pos, player: u8) -> bool {
+        if !self.rules.captures {
+            return false;
+        }
+        let me = stone(player);
+        let op = stone(1 - player);
+        let s = s as isize;
+        RAYS.iter().any(|&d| {
+            self.cells[(s + d) as usize] == op
+                && self.cells[(s + 2 * d) as usize] == op
+                && self.cells[(s + 3 * d) as usize] == me
+        })
+    }
+
+    /// Number of line directions in which playing `s` forms a free three.
+    #[inline]
+    pub fn free_three_count(&self, s: Pos, player: u8) -> u32 {
+        let t = tables();
+        let k = &self.keys[s as usize];
+        let f = &t.free_three[player as usize];
+        f[k[0] as usize] as u32 + f[k[1] as usize] as u32 + f[k[2] as usize] as u32 + f[k[3] as usize] as u32
+    }
+
+    #[inline]
+    pub fn is_double_three(&self, s: Pos, player: u8) -> bool {
+        self.rules.no_double_three
+            && self.free_three_count(s, player) >= 2
+            && !self.captures_at(s, player)
+    }
+
+    #[inline]
+    pub fn is_legal(&self, s: Pos, player: u8) -> bool {
+        self.cells[s as usize] == EMPTY && !self.is_double_three(s, player)
+    }
+
+    fn run_len(&self, s: usize, d: isize, code: u8) -> usize {
+        let mut n = 1;
+        let mut c = s as isize + d;
+        while self.cells[c as usize] == code {
+            n += 1;
+            c += d;
+        }
+        let mut c = s as isize - d;
+        while self.cells[c as usize] == code {
+            n += 1;
+            c -= d;
+        }
+        n
+    }
+
+    fn makes_five(&self, s: usize, code: u8) -> bool {
+        DIR.iter().any(|&d| self.run_len(s, d, code) >= 5)
+    }
+
+    pub fn has_five(&self, player: u8) -> bool {
+        let code = stone(player);
+        all_positions().any(|p| {
+            let s = p as usize;
+            self.cells[s] == code
+                && DIR.iter().any(|&d| {
+                    self.cells[(s as isize - d) as usize] != code && self.run_len(s, d, code) >= 5
+                })
+        })
+    }
+
+    /// Positions where `attacker` can capture a pair right now.
+    pub fn capture_moves(&self, attacker: u8, out: &mut Vec<Pos>) {
+        self.capture_scan(attacker, Some(out), None);
+    }
+
+    /// Scan pairs of the victim's stones. Fills capture moves (`X O O _` ends) and
+    /// capture threat moves (`_ O O _` ends: playing one threatens the other).
+    pub fn capture_scan(&self, attacker: u8, mut caps: Option<&mut Vec<Pos>>, mut threats: Option<&mut Vec<Pos>>) {
+        if !self.rules.captures {
+            return;
+        }
+        let me = stone(attacker);
+        let op = stone(1 - attacker);
+        for p in all_positions() {
+            let s = p as isize;
+            if self.cells[s as usize] != op {
+                continue;
+            }
+            for &d in &DIR {
+                if self.cells[(s + d) as usize] != op {
+                    continue;
+                }
+                let a = (s - d) as usize;
+                let b = (s + 2 * d) as usize;
+                let (ca, cb) = (self.cells[a], self.cells[b]);
+                if ca == me && cb == EMPTY {
+                    if let Some(v) = caps.as_deref_mut() {
+                        v.push(b as Pos)
+                    }
+                } else if cb == me && ca == EMPTY {
+                    if let Some(v) = caps.as_deref_mut() {
+                        v.push(a as Pos)
+                    }
+                } else if ca == EMPTY && cb == EMPTY {
+                    if let Some(v) = threats.as_deref_mut() {
+                        v.push(a as Pos);
+                        v.push(b as Pos);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Can `breaker` (to move) answer the five of `owner` with a capture that either
+    /// removes a stone of every five or wins by reaching 10 captured stones?
+    fn five_breakable(&self, owner: u8) -> bool {
+        let breaker = 1 - owner;
+        let mut caps = Vec::new();
+        self.capture_moves(breaker, &mut caps);
+        if caps.is_empty() {
+            return false;
+        }
+        let me = stone(breaker);
+        let op = stone(owner);
+        for &c in &caps {
+            let mut tmp = self.clone_cells_only();
+            tmp.cells[c as usize] = me;
+            let mut n = self.captures[breaker as usize];
+            let s = c as isize;
+            for &d in &RAYS {
+                if tmp.cells[(s + d) as usize] == op
+                    && tmp.cells[(s + 2 * d) as usize] == op
+                    && tmp.cells[(s + 3 * d) as usize] == me
+                {
+                    tmp.cells[(s + d) as usize] = EMPTY;
+                    tmp.cells[(s + 2 * d) as usize] = EMPTY;
+                    n += 1;
+                }
+            }
+            if n >= 5 || !tmp.has_five_raw(owner) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn clone_cells_only(&self) -> RawCells {
+        RawCells { cells: self.cells }
+    }
+
+    /// Play a move for the side to move. The move must be legal.
+    pub fn make(&mut self, s: Pos) -> Status {
+        let p = self.side;
+        let q = 1 - p;
+        let me = stone(p);
+        let op = stone(q);
+        let mut u = Undo { pos: s, caps: [0; 16], ncap: 0, prev_pending: self.pending, prev_hash: self.hash };
+        let z = zobrist();
+        self.set_cell(s as usize, me);
+        if self.rules.captures {
+            let si = s as isize;
+            for &d in &RAYS {
+                let a = (si + d) as usize;
+                let b = (si + 2 * d) as usize;
+                if self.cells[a] == op && self.cells[b] == op && self.cells[(si + 3 * d) as usize] == me {
+                    self.set_cell(a, EMPTY);
+                    self.set_cell(b, EMPTY);
+                    u.caps[u.ncap as usize] = a as Pos;
+                    u.caps[u.ncap as usize + 1] = b as Pos;
+                    u.ncap += 2;
+                    let c = self.captures[p as usize] as usize;
+                    self.hash ^= z.caps[p as usize][c.min(7)] ^ z.caps[p as usize][(c + 1).min(7)];
+                    self.captures[p as usize] += 1;
+                }
+            }
+        }
+        self.side = q;
+        self.hash ^= z.side;
+        self.stack.push(u);
+
+        let status = self.status_after(s, p);
+        if self.pending != u.prev_pending {
+            self.hash ^= z.pending[u.prev_pending as usize] ^ z.pending[self.pending as usize];
+        }
+        status
+    }
+
+    fn status_after(&mut self, s: Pos, p: u8) -> Status {
+        let q = 1 - p;
+        if self.rules.captures && self.captures[p as usize] >= 5 {
+            return Status::Win(p, WinKind::Capture);
+        }
+        if self.pending == q + 1 {
+            if self.has_five(q) {
+                return Status::Win(q, WinKind::Five);
+            }
+            self.pending = 0;
+        }
+        if self.makes_five(s as usize, stone(p)) {
+            if self.rules.captures && self.five_breakable(p) {
+                self.pending = p + 1;
+            } else {
+                return Status::Win(p, WinKind::Five);
+            }
+        }
+        if self.stones as usize == N * N {
+            return Status::Draw;
+        }
+        Status::Ongoing
+    }
+
+    pub fn unmake(&mut self) {
+        let u = self.stack.pop().expect("unmake with empty stack");
+        let p = 1 - self.side;
+        let op = stone(1 - p);
+        for i in 0..u.ncap as usize {
+            self.set_cell(u.caps[i] as usize, op);
+        }
+        self.captures[p as usize] -= u.ncap / 2;
+        self.set_cell(u.pos as usize, EMPTY);
+        self.side = p;
+        self.pending = u.prev_pending;
+        self.hash = u.prev_hash;
+    }
+
+    pub fn ply(&self) -> usize {
+        self.stack.len()
+    }
+
+    pub fn last_move(&self) -> Option<Pos> {
+        self.stack.last().map(|u| u.pos)
+    }
+
+    pub fn last_captures(&self) -> Vec<Pos> {
+        self.stack.last().map(|u| u.caps[..u.ncap as usize].to_vec()).unwrap_or_default()
+    }
+
+    pub fn history(&self) -> Vec<Pos> {
+        self.stack.iter().map(|u| u.pos).collect()
+    }
+
+    /// Positions of the winning five(s) of `player`, for display.
+    pub fn five_cells(&self, player: u8) -> Vec<Pos> {
+        let code = stone(player);
+        let mut out = Vec::new();
+        for p in all_positions() {
+            let s = p as usize;
+            if self.cells[s] != code {
+                continue;
+            }
+            for &d in &DIR {
+                if self.cells[(s as isize - d) as usize] == code {
+                    continue;
+                }
+                if self.run_len(s, d, code) >= 5 {
+                    let mut c = s as isize;
+                    while self.cells[c as usize] == code {
+                        out.push(c as Pos);
+                        c += d;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn to_string_board(&self) -> String {
+        let mut s = String::new();
+        for y in 0..N {
+            for x in 0..N {
+                let p = pos(x, y);
+                let ch = match self.at(p) {
+                    1 => 'X',
+                    2 => 'O',
+                    _ => {
+                        if Some(p) == self.last_move() {
+                            '*'
+                        } else {
+                            '.'
+                        }
+                    }
+                };
+                s.push(ch);
+                s.push(' ');
+            }
+            s.push('\n');
+        }
+        s
+    }
+}
+
+struct RawCells {
+    cells: [u8; SIZE],
+}
+
+impl RawCells {
+    fn has_five_raw(&self, player: u8) -> bool {
+        let code = stone(player);
+        all_positions().any(|p| {
+            let s = p as isize;
+            self.cells[s as usize] == code
+                && DIR.iter().any(|&d| {
+                    if self.cells[(s - d) as usize] == code {
+                        return false;
+                    }
+                    let mut n = 0;
+                    let mut c = s;
+                    while self.cells[c as usize] == code {
+                        n += 1;
+                        c += d;
+                    }
+                    n >= 5
+                })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn play(b: &mut Board, moves: &[(usize, usize)]) -> Status {
+        let mut st = Status::Ongoing;
+        for &(x, y) in moves {
+            assert!(b.is_legal(pos(x, y), b.side), "illegal {:?}", (x, y));
+            st = b.make(pos(x, y));
+        }
+        st
+    }
+
+    /// Recompute everything from scratch and compare with incremental state.
+    fn check_consistency(b: &Board) {
+        let mut fresh = Board::new(b.rules);
+        // replay stones directly
+        for p in all_positions() {
+            let c = b.at(p);
+            if c != EMPTY {
+                fresh.set_cell(p as usize, c);
+            }
+        }
+        assert_eq!(fresh.keys[..], b.keys[..]);
+        assert_eq!(fresh.eval_sum, b.eval_sum);
+        assert_eq!(fresh.p4count, b.p4count);
+        for p in all_positions() {
+            assert_eq!(fresh.near[p as usize], b.near[p as usize]);
+            assert_eq!(fresh.p4[0][p as usize], b.p4[0][p as usize]);
+        }
+    }
+
+    #[test]
+    fn capture_and_undo() {
+        let mut b = Board::new(Rules::SUBJECT);
+        let h0 = b.hash;
+        // Black X at (0,0), White pair (1,1),(2,2), Black captures at (3,3)
+        play(&mut b, &[(0, 0), (1, 1), (10, 10), (2, 2)]);
+        let st = play(&mut b, &[(3, 3)]);
+        assert_eq!(st, Status::Ongoing);
+        assert_eq!(b.captures[BLACK as usize], 1);
+        assert_eq!(b.at(pos(1, 1)), EMPTY);
+        assert_eq!(b.at(pos(2, 2)), EMPTY);
+        check_consistency(&b);
+        for _ in 0..5 {
+            b.unmake();
+        }
+        assert_eq!(b.hash, h0);
+        assert_eq!(b.stones, 0);
+        check_consistency(&b);
+    }
+
+    #[test]
+    fn moving_into_capture_is_safe() {
+        let mut b = Board::new(Rules::SUBJECT);
+        // X . O X : white plays the gap; no capture of white
+        play(&mut b, &[(5, 5), (7, 5), (8, 5), (6, 5)]);
+        assert_eq!(b.at(pos(6, 5)), stone(WHITE));
+        assert_eq!(b.at(pos(7, 5)), stone(WHITE));
+        assert_eq!(b.captures, [0, 0]);
+    }
+
+    #[test]
+    fn double_three_forbidden() {
+        let mut b = Board::new(Rules::SUBJECT);
+        // Subject example: diagonal x at (1,1),(2,2); horizontal at (5,4),(6,4)? use own setup
+        // Black stones: (4,4),(5,4) horizontal, (3,2),(3,3) vertical -> (3,4) makes two free threes
+        play(&mut b, &[(4, 4), (15, 15), (5, 4), (15, 13), (3, 2), (13, 15), (3, 3), (17, 17)]);
+        assert!(b.is_double_three(pos(3, 4), BLACK));
+        assert!(!b.is_legal(pos(3, 4), BLACK));
+        // Block one of them with white: then legal
+        let mut b2 = b.clone();
+        b2.unmake();
+        play(&mut b2, &[(6, 4)]);
+        assert!(b2.is_legal(pos(3, 4), BLACK));
+    }
+
+    #[test]
+    fn five_wins_and_breakable_five() {
+        let mut b = Board::new(Rules::SUBJECT);
+        let st = play(
+            &mut b,
+            &[(0, 0), (18, 18), (1, 0), (18, 16), (2, 0), (16, 18), (3, 0), (14, 18), (4, 0)],
+        );
+        assert_eq!(st, Status::Win(BLACK, WinKind::Five));
+
+        // Breakable five: black five on row 5, a black pair (6,6),(6,7) flanked by white at (6,8)
+        let mut b = Board::new(Rules::SUBJECT);
+        play(
+            &mut b,
+            &[(2, 5), (6, 8), (3, 5), (0, 18), (4, 5), (1, 18), (5, 5), (2, 18), (6, 6), (4, 18)],
+        );
+        // black (6,5),(6,6) vertical pair: white at (6,4)? (6,7) - set it so playing (6,5) gives pair (6,5),(6,6) between (6,4) and (6,7)
+        let st = b.make(pos(6, 5));
+        // pair (6,5),(6,6) is flanked by white at (6,8)? no: needs (6,4) and (6,7). Not capturable -> win
+        assert_eq!(st, Status::Win(BLACK, WinKind::Five));
+
+        let mut b = Board::new(Rules::SUBJECT);
+        play(
+            &mut b,
+            &[(2, 5), (6, 7), (3, 5), (0, 18), (4, 5), (1, 18), (5, 5), (2, 18), (6, 6), (4, 18)],
+        );
+        // now (6,5),(6,6) pair with white at (6,7): white can capture at (6,4)
+        let st = b.make(pos(6, 5));
+        assert_eq!(st, Status::Ongoing);
+        assert_eq!(b.pending, BLACK + 1);
+        // white does not break -> black wins
+        let mut b2 = b.clone();
+        assert_eq!(b2.make(pos(10, 10)), Status::Win(BLACK, WinKind::Five));
+        // white breaks by capture -> game goes on
+        let st = b.make(pos(6, 4));
+        assert_eq!(st, Status::Ongoing);
+        assert_eq!(b.pending, 0);
+        assert_eq!(b.captures[WHITE as usize], 1);
+        check_consistency(&b);
+    }
+
+    #[test]
+    fn ten_captures_win() {
+        let mut b = Board::new(Rules::SUBJECT);
+        b.captures[BLACK as usize] = 4;
+        play(&mut b, &[(0, 0), (1, 0), (10, 10), (2, 0)]);
+        assert_eq!(b.make(pos(3, 0)), Status::Win(BLACK, WinKind::Capture));
+    }
+
+    #[test]
+    fn random_consistency() {
+        let mut b = Board::new(Rules::SUBJECT);
+        let mut r: u64 = 12345;
+        for _ in 0..300 {
+            r ^= r << 13;
+            r ^= r >> 7;
+            r ^= r << 17;
+            let p = pos((r % 19) as usize, ((r >> 8) % 19) as usize);
+            if b.is_legal(p, b.side) {
+                if let Status::Ongoing = b.make(p) {
+                } else {
+                    b.unmake();
+                }
+            }
+            if r % 7 == 0 && b.ply() > 0 {
+                b.unmake();
+            }
+        }
+        check_consistency(&b);
+    }
+}
