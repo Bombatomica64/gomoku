@@ -63,9 +63,10 @@ pub struct AiWorker {
     shared: Arc<Shared>,
 }
 
-/// Default search threads: the machine's parallelism, at most 4.
+/// Search threads (Lazy SMP): at least 4, more on bigger machines (up to 8,
+/// past which the shared-table search gains little).
 pub fn default_threads() -> usize {
-    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 4)
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(4, 8)
 }
 
 impl AiWorker {
