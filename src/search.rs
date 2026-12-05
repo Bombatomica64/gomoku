@@ -42,6 +42,10 @@ pub struct Params {
     pub id_cut: u64,
     /// Depth the search always tries to complete (time permitting).
     pub min_depth: i32,
+    /// Hard time limit (ms) while `min_depth` is not yet complete: past
+    /// `time_ms`, the search may continue up to here to finish it. Once
+    /// `min_depth` is done, `time_ms` applies again.
+    pub hard_ms: u64,
     /// Use the learned evaluation (`nn.rs`) when a network is loaded.
     pub nn: bool,
     /// Root move-ordering bonus per unit of transformer policy probability
@@ -68,6 +72,7 @@ impl Default for Params {
             qdepth: 6,
             id_cut: 42,
             min_depth: 10,
+            hard_ms: 1000,
             nn: false,
             tf: 0,
         }
@@ -110,6 +115,7 @@ impl Params {
                 ("qdepth", None) => self.qdepth = v.max(0) as usize,
                 ("id_cut", None) => self.id_cut = v.clamp(1, 100) as u64,
                 ("min_depth", None) => self.min_depth = v as i32,
+                ("hard", None) => self.hard_ms = v.max(0) as u64,
                 ("nn", None) => self.nn = v != 0,
                 ("tf", None) => self.tf = v.max(0) as i32,
                 _ => return Err(format!("unknown parameter {k}")),
@@ -223,6 +229,8 @@ pub struct SearchResult {
     pub iterations: Vec<IterInfo>,
     /// Root moves in search order with their last known score (bounds for non-PV moves).
     pub root_moves: Vec<(Pos, i32)>,
+    /// Only one move was possible (searched briefly, for the info panel).
+    pub forced: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -898,7 +906,9 @@ impl Searcher {
     /// Search the current position and return the best move.
     pub fn search(&mut self, mut on_iter: impl FnMut(&IterInfo)) -> SearchResult {
         self.start = Instant::now();
-        self.deadline = self.start + Duration::from_millis(self.params.time_ms);
+        // Until min_depth is complete the search may run to the hard limit;
+        // main_run moves the deadline back to time_ms once it is.
+        self.deadline = self.start + Duration::from_millis(self.params.time_ms.max(self.params.hard_ms));
         self.reset_for_search();
         let mut res = SearchResult::default();
 
@@ -927,8 +937,9 @@ impl Searcher {
             }
             res.best = moves.first().map(|m| m.0).unwrap_or(NO_POS);
             if moves.len() <= 1 {
-                // forced: search only briefly (for the info panel)
-                self.deadline = self.start + Duration::from_millis(self.params.time_ms.min(100));
+                // Forced: the move is known; search to the minimum depth only
+                // (for the info panel), which is quick with one root move.
+                res.forced = true;
             }
         }
 
@@ -1049,12 +1060,15 @@ impl Searcher {
             res.root_moves = rs;
             // A proven result needs no deeper search, but keep going to the
             // minimum depth so the reported depth stays meaningful.
-            if score.abs() > MATE_BOUND && depth >= self.params.min_depth {
+            if (res.forced || score.abs() > MATE_BOUND) && depth >= self.params.min_depth {
                 break;
             }
-            let el = self.start.elapsed().as_millis() as u64;
-            if depth >= self.params.min_depth && el * 100 > self.params.time_ms * self.params.id_cut {
-                break;
+            if depth >= self.params.min_depth {
+                self.deadline = self.start + Duration::from_millis(self.params.time_ms);
+                let el = self.start.elapsed().as_millis() as u64;
+                if el * 100 > self.params.time_ms * self.params.id_cut {
+                    break;
+                }
             }
         }
         res.nodes = self.nodes;

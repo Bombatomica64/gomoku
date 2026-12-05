@@ -255,31 +255,37 @@ pub fn arena(a_spec: &str, b_spec: &str, pairs: usize, time_ms: u64, jobs: usize
         r ^= r << 17;
         r
     };
+    // Distinct openings (up to symmetry) of 3 to 7 stones in the 9x9 centre,
+    // as for self-play: with fewer stones there are so few openings that the
+    // near-deterministic engines replay the same games.
     let mut openings = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     while openings.len() < pairs {
         let mut b = Board::new(rules);
-        let n = 2 + (rnd() % 3) as usize;
+        let n = 3 + (rnd() % 5) as usize;
         let mut ok = true;
         for i in 0..n {
-            let p = if i == 0 { pos(9, 9) } else { pos(7 + (rnd() % 5) as usize, 7 + (rnd() % 5) as usize) };
+            let p = if i == 0 { pos(9, 9) } else { pos(5 + (rnd() % 9) as usize, 5 + (rnd() % 9) as usize) };
             if !b.is_legal(p, b.side) || b.make(p) != Status::Ongoing {
                 ok = false;
                 break;
             }
         }
-        if ok {
+        if ok && seen.insert(crate::tune::opening_key(&b.history())) {
             openings.push(b.history());
         }
     }
     let tasks: Vec<(usize, bool)> = (0..pairs).flat_map(|i| [(i, true), (i, false)]).collect();
     let next = Arc::new(AtomicUsize::new(0));
     let results = Arc::new(Mutex::new((0.0f64, 0usize, 0usize, 0usize, Vec::<u64>::new(), Vec::<i32>::new())));
+    // A's points per opening (both colours), for the paired error estimate.
+    let pair_pts = Arc::new(Mutex::new(vec![(0.0f64, 0u8); pairs]));
     let openings = Arc::new(openings);
     let tasks = Arc::new(tasks);
     let handles: Vec<_> = (0..jobs.max(1))
         .map(|_| {
-            let (next, results, openings, tasks, pa, pb) =
-                (next.clone(), results.clone(), openings.clone(), tasks.clone(), pa.clone(), pb.clone());
+            let (next, results, openings, tasks, pa, pb, pair_pts) =
+                (next.clone(), results.clone(), openings.clone(), tasks.clone(), pa.clone(), pb.clone(), pair_pts.clone());
             std::thread::spawn(move || loop {
                 let i = next.fetch_add(1, Ordering::SeqCst);
                 if i >= tasks.len() {
@@ -301,7 +307,7 @@ pub fn arena(a_spec: &str, b_spec: &str, pairs: usize, time_ms: u64, jobs: usize
                         sa.set_board(&b);
                         let r = sa.search(|_| {});
                         a_times.push(r.time_ms);
-                        a_depths.push(r.depth);
+                        a_depths.push(if r.forced { -1 - r.depth } else { r.depth });
                         r
                     } else {
                         sb.set_board(&b);
@@ -325,6 +331,11 @@ pub fn arena(a_spec: &str, b_spec: &str, pairs: usize, time_ms: u64, jobs: usize
                     }
                     _ => (0.5, "draw".to_string()),
                 };
+                {
+                    let mut pp = pair_pts.lock().unwrap();
+                    pp[oi].0 += pts;
+                    pp[oi].1 += 1;
+                }
                 let mut g = results.lock().unwrap();
                 g.0 += pts;
                 if pts == 1.0 {
@@ -358,15 +369,29 @@ pub fn arena(a_spec: &str, b_spec: &str, pairs: usize, time_ms: u64, jobs: usize
     let score = g.0 / n.max(1.0);
     let elo = if score > 0.0 && score < 1.0 { -400.0 * (1.0 / score - 1.0).log10() } else { f64::NAN };
     // standard error of the mean score -> elo error (approx)
-    let var = ((g.1 as f64) * (1.0 - score).powi(2) + (g.2 as f64) * score.powi(2) + (g.3 as f64) * (0.5 - score).powi(2)) / n.max(1.0);
-    let se = (var / n.max(1.0)).sqrt();
+    // Standard error from the per-opening pair scores: the two games of a
+    // pair share the opening, so colour advantage and opening bias cancel.
+    let pp = pair_pts.lock().unwrap();
+    let full: Vec<f64> = pp.iter().filter(|p| p.1 == 2).map(|p| p.0 / 2.0).collect();
+    let m = full.len() as f64;
+    let mean = full.iter().sum::<f64>() / m.max(1.0);
+    let var = full.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (m - 1.0).max(1.0);
+    let se = (var / m.max(1.0)).sqrt();
     let elo_err = 400.0 / std::f64::consts::LN_10 * se / (score * (1.0 - score)).max(1e-6) * 1.96;
     let avg_t = g.4.iter().sum::<u64>() as f64 / g.4.len().max(1) as f64;
     let max_t = g.4.iter().max().copied().unwrap_or(0);
-    let avg_d = g.5.iter().sum::<i32>() as f64 / g.5.len().max(1) as f64;
-    let ge10 = g.5.iter().filter(|&&d| d >= 10).count() as f64 / g.5.len().max(1) as f64 * 100.0;
+    // Depth over searched moves; forced moves (stored as -1 - depth) are counted apart.
+    let searched: Vec<i32> = g.5.iter().copied().filter(|&d| d >= 0).collect();
+    let forced_d: Vec<i32> = g.5.iter().filter(|&&d| d < 0).map(|&d| -1 - d).collect();
+    let forced = format!("{}, {} at depth >= 10", forced_d.len(), forced_d.iter().filter(|&&d| d >= 10).count());
+    let avg_d = searched.iter().sum::<i32>() as f64 / searched.len().max(1) as f64;
+    let ge10 = searched.iter().filter(|&&d| d >= 10).count() as f64 / searched.len().max(1) as f64 * 100.0;
+    let mut hist = [0usize; 12];
+    for &d in &searched {
+        hist[(d as usize).min(11)] += 1;
+    }
     println!(
-        "\nRESULT A {} - B {} - D {}  score {:.1}%  elo {:+.0} ±{:.0}  | A avg time {:.0}ms max {}ms avg depth {:.1} depth>=10 {:.0}%",
-        g.1, g.2, g.3, score * 100.0, elo, elo_err, avg_t, max_t, avg_d, ge10
+        "\nRESULT A {} - B {} - D {}  score {:.1}%  elo {:+.0} ±{:.0}  | A avg time {:.0}ms max {}ms avg depth {:.1} depth>=10 {:.0}% (forced moves apart: {}; depth histogram {:?})",
+        g.1, g.2, g.3, score * 100.0, elo, elo_err, avg_t, max_t, avg_d, ge10, forced, hist
     );
 }
