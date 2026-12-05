@@ -136,10 +136,12 @@ pub struct CellWeights {
 impl Default for CellWeights {
     fn default() -> Self {
         CellWeights {
-            //   -  B1 F1  B2  F2  B3  F3   B4   F4   F5
-            pat: [0, 1, 3, 5, 14, 18, 50, 60, 120, 300],
-            //   none F2 B3 F2x2 B3+ F3 F3+ F3x2 B4  B4+ B4F3 F4   FIVE
-            p4: [0, 0, 0, 10, 10, 0, 40, 120, 0, 40, 200, 300, 300],
+            // Fitted by Texel tuning on self-play games (`Gomoku --tune`,
+            // round 1; see docs/AI.md). Fives are not tuned.
+            //   -  B1  F1  B2  F2 B3 F3   B4   F4   F5
+            pat: [0, 18, 20, 16, 0, 0, 0, 293, 505, 300],
+            //   none F2  B3 F2x2 B3+  F3 F3+ F3x2  B4 B4+ B4F3  F4  FIVE
+            p4: [0, 0, 113, 90, 179, 121, 206, 0, 262, 446, 61, 281, 300],
         }
     }
 }

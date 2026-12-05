@@ -53,10 +53,11 @@ impl Default for Params {
     fn default() -> Self {
         Params {
             cell: CellWeights::default(),
-            cap_w: [0, 250, 600, 1300, 3000, 0],
-            cap_threat: [60, 90, 140, 250, 900, 0],
-            tempo_f4: 6000,
-            tempo: 40,
+            // Texel-tuned with the cell weights (CellWeights::default).
+            cap_w: [0, 333, 1229, 2749, 5129, 0],
+            cap_threat: [995, 1144, 1257, 1818, 900, 0],
+            tempo_f4: 3720,
+            tempo: 1005,
             width: [30, 16, 12, 10, 8, 8, 7, 6, 6, 6],
             time_ms: 450,
             max_depth: 40,
