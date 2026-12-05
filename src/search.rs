@@ -918,9 +918,11 @@ impl Searcher {
             return res;
         }
 
-        // Transformer policy at the root (bonus mode).
+        // Transformer policy at the root (bonus mode). Skip when root move
+        // generation will ignore the prior (pending five, immediate win, or
+        // forced defence against a four).
         self.prior = None;
-        if self.params.tf > 0 {
+        if self.params.tf > 0 && self.needs_root_prior() {
             if let Some(net) = crate::tf::net() {
                 self.prior = Some(Arc::new(net.root_prior(&self.board, self.params.threads.max(1))));
             }
@@ -977,6 +979,24 @@ impl Searcher {
         self.helpers = helpers;
         res.time_ms = self.start.elapsed().as_millis() as u64;
         res
+    }
+
+    fn needs_root_prior(&self) -> bool {
+        let b = &self.board;
+        let me = b.side;
+        let op = 1 - me;
+        let (meu, opu) = (me as usize, op as usize);
+        if b.pending == op + 1 || b.p4count[meu][P4_FIVE as usize] > 0 || b.p4count[opu][P4_FIVE as usize] > 0 {
+            return false;
+        }
+        if b.rules.captures && b.captures[meu] >= 4 {
+            let mut caps = Vec::new();
+            b.capture_moves(me, &mut caps);
+            if !caps.is_empty() {
+                return false;
+            }
+        }
+        true
     }
 
     fn reset_for_search(&mut self) {
