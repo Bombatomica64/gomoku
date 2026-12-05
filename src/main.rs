@@ -1,6 +1,8 @@
 use gomoku::board::Rules;
 use gomoku::cli;
 
+mod gui;
+
 fn arg_val<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> T {
     args.iter()
         .position(|a| a == name)
@@ -34,6 +36,10 @@ fn main() {
     } else if args.iter().any(|a| a == "--pbrain") {
         cli::pbrain(rules);
     } else {
-        eprintln!("GUI not built yet");
+        // GPUI panics when no display server is reachable: report it instead of a backtrace hint.
+        if std::panic::catch_unwind(gui::run).is_err() {
+            eprintln!("Gomoku: the graphical interface could not start (is a display available?)");
+            std::process::exit(1);
+        }
     }
 }
