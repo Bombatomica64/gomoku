@@ -11,10 +11,15 @@ name = "Gomoku"
 path = "src/main.rs"
 
 [dependencies]
+gpui-kit = "0.12"
+
+[dev-dependencies]
+# Headless window harness for the GUI smoke test.
+gpui-kit = { version = "0.12", features = ["test-support"] }
 
 [profile.release]
 opt-level = 3
-lto = "fat"
+lto = "thin"
 codegen-units = 1
 panic = "unwind"
 debug = false
