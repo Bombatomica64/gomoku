@@ -220,6 +220,8 @@ pub struct Board {
     pub five_set: [Bitset; 2],
     stack: Vec<Undo>,
     weights: CellWeights,
+    /// Learned-evaluation accumulators, when enabled (see `nn.rs`).
+    pub nn: Option<crate::nn::Acc>,
 }
 
 impl Board {
@@ -249,6 +251,7 @@ impl Board {
             five_set: [Bitset::default(); 2],
             stack: Vec::with_capacity(512),
             weights,
+            nn: None,
         };
         for p in all_positions() {
             b.cells[p as usize] = EMPTY;
@@ -284,6 +287,28 @@ impl Board {
     }
 
     /// Change the evaluation weights, recomputing all per-cell values.
+    /// Turn the learned evaluation on (if a network is loaded) or off.
+    pub fn set_nn(&mut self, on: bool) {
+        self.nn = None;
+        if !on {
+            return;
+        }
+        if crate::nn::net().is_some() {
+            let mut acc = crate::nn::Acc::new(SIZE);
+            for p in all_positions() {
+                acc.mark(p as usize);
+            }
+            self.nn = Some(acc);
+        }
+    }
+
+    /// Learned-evaluation pooled vector for perspective `p` (0 black, 1 white).
+    pub fn nn_pool(&mut self, p: usize) -> Option<[i32; crate::nn::D]> {
+        let net = crate::nn::net()?;
+        let acc = self.nn.as_mut()?;
+        Some(*acc.pool(net, p, &self.cells, &self.keys))
+    }
+
     pub fn set_weights(&mut self, w: CellWeights) {
         if w.pat == self.weights.pat && w.p4 == self.weights.p4 {
             return;
@@ -382,17 +407,23 @@ impl Board {
         for d in 0..4 {
             let off = DIR[d];
             for k in 1..=4isize {
-                let c = (s as isize - k * off) as usize;
-                self.keys[c][d] ^= diff << (2 * slot(k));
-                if self.cells[c] == EMPTY && self.refresh_pat(c, d) {
-                    self.refresh_cell(c);
-                }
-                let c = (s as isize + k * off) as usize;
-                self.keys[c][d] ^= diff << (2 * slot(-k));
-                if self.cells[c] == EMPTY && self.refresh_pat(c, d) {
-                    self.refresh_cell(c);
+                for (c, sl) in [((s as isize - k * off) as usize, slot(k)), ((s as isize + k * off) as usize, slot(-k))] {
+                    self.keys[c][d] ^= diff << (2 * sl);
+                    let content = self.cells[c];
+                    if content == WALL {
+                        continue;
+                    }
+                    if let Some(acc) = self.nn.as_mut() {
+                        acc.mark(c);
+                    }
+                    if content == EMPTY && self.refresh_pat(c, d) {
+                        self.refresh_cell(c);
+                    }
                 }
             }
+        }
+        if let Some(acc) = self.nn.as_mut() {
+            acc.mark(s);
         }
         if code == EMPTY {
             self.stones -= 1;

@@ -33,6 +33,43 @@ fn main() {
             rules,
             arg_val(&args, "--seed", 1),
         );
+    } else if args.iter().any(|a| a == "--gendata") {
+        gomoku::tune::gendata(
+            arg_val(&args, "--games", 100),
+            arg_val(&args, "--time", 50),
+            arg_val(&args, "--jobs", 6),
+            arg_val(&args, "--seed", 1),
+            &arg_val(&args, "--p", String::new()),
+            &arg_val(&args, "--out", "games.txt".to_string()),
+        );
+    } else if args.iter().any(|a| a == "--tfcheck") {
+        // Compare the Rust transformer with PyTorch: --net tf.bin --data samples.bin
+        let path = arg_val(&args, "--net", "tf.bin".to_string());
+        let net = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| gomoku::tf::Tf::parse(&b));
+        match net {
+            Ok(net) => {
+                let ok = gomoku::tf::check(&net, &arg_val(&args, "--data", String::new()), &format!("{path}.ref"));
+                std::process::exit(if ok { 0 } else { 1 });
+            }
+            Err(e) => {
+                eprintln!("{path}: {e}");
+                std::process::exit(2);
+            }
+        }
+    } else if args.iter().any(|a| a == "--dumpnn") {
+        let data: Vec<String> =
+            arg_val(&args, "--data", "games.txt".to_string()).split(',').map(str::to_string).collect();
+        let policy = args.iter().any(|a| a == "--policy");
+        gomoku::tune::dump_nn(&data, &arg_val(&args, "--out", "samples.bin".to_string()), policy);
+    } else if args.iter().any(|a| a == "--tune") {
+        let data: Vec<String> =
+            arg_val(&args, "--data", "games.txt".to_string()).split(',').map(str::to_string).collect();
+        gomoku::tune::tune(
+            &data,
+            &arg_val(&args, "--p", String::new()),
+            arg_val(&args, "--iters", 2000),
+            &arg_val(&args, "--out", "tuned.txt".to_string()),
+        );
     } else if args.iter().any(|a| a == "--pbrain") {
         cli::pbrain(rules);
     } else {

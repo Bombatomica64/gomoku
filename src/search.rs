@@ -42,6 +42,11 @@ pub struct Params {
     pub id_cut: u64,
     /// Depth the search always tries to complete (time permitting).
     pub min_depth: i32,
+    /// Use the learned evaluation (`nn.rs`) when a network is loaded.
+    pub nn: bool,
+    /// Root move-ordering bonus per unit of transformer policy probability
+    /// (`tf.rs`, when a network is loaded); 0 = off.
+    pub tf: i32,
 }
 
 impl Default for Params {
@@ -62,6 +67,8 @@ impl Default for Params {
             qdepth: 6,
             id_cut: 42,
             min_depth: 10,
+            nn: false,
+            tf: 0,
         }
     }
 }
@@ -102,6 +109,8 @@ impl Params {
                 ("qdepth", None) => self.qdepth = v.max(0) as usize,
                 ("id_cut", None) => self.id_cut = v.clamp(1, 100) as u64,
                 ("min_depth", None) => self.min_depth = v as i32,
+                ("nn", None) => self.nn = v != 0,
+                ("tf", None) => self.tf = v.max(0) as i32,
                 _ => return Err(format!("unknown parameter {k}")),
             }
         }
@@ -258,6 +267,8 @@ pub struct Searcher {
     stop_helpers: Arc<AtomicBool>,
     is_helper: bool,
     helper_id: usize,
+    /// Transformer policy for the root position, indexed by `Pos`.
+    prior: Option<Arc<Vec<f32>>>,
 }
 
 impl Searcher {
@@ -269,6 +280,7 @@ impl Searcher {
     fn with_tt(board: Board, params: Params, tt: Arc<Tt>) -> Searcher {
         let mut board = board;
         board.set_weights(params.cell);
+        board.set_nn(params.nn);
         Searcher {
             board,
             params,
@@ -291,12 +303,14 @@ impl Searcher {
             stop_helpers: Arc::new(AtomicBool::new(false)),
             is_helper: false,
             helper_id: 0,
+            prior: None,
         }
     }
 
     pub fn set_board(&mut self, board: &Board) {
         self.board = board.clone();
         self.board.set_weights(self.params.cell);
+        self.board.set_nn(self.params.nn);
     }
 
     pub fn clear(&mut self) {
@@ -309,7 +323,15 @@ impl Searcher {
     // ---------------------------------------------------------------- evaluation
 
     /// Static evaluation from the point of view of the side to move.
-    pub fn evaluate(&self) -> i32 {
+    pub fn evaluate(&mut self) -> i32 {
+        if self.board.nn.is_some() {
+            let me = self.board.side as usize;
+            if let (Some(pool), Some(net)) = (self.board.nn_pool(me), crate::nn::net()) {
+                let b = &self.board;
+                let logit = net.head(&pool, b.captures[me], b.captures[1 - me]);
+                return ((logit * net.scale) as i32).clamp(-30000, 30000);
+            }
+        }
         let b = &self.board;
         let me = b.side as usize;
         let op = 1 - me;
@@ -325,7 +347,7 @@ impl Searcher {
     }
 
     /// Number of distinct capture moves available to (side to move, opponent).
-    fn count_capture_moves(&self) -> (i32, i32) {
+    pub fn count_capture_moves(&self) -> (i32, i32) {
         let b = &self.board;
         let me = stone(b.side);
         let op = stone(1 - b.side);
@@ -469,6 +491,14 @@ impl Searcher {
             if self.board.is_legal(c, me) {
                 let s = self.order_score(c, ply, tt_move, &my_caps, &op_caps, &my_threats);
                 out.push((c, s));
+            }
+        }
+        if ply == 0 && matches!(kind, Gen::Normal | Gen::Defend3) {
+            if let Some(prior) = &self.prior {
+                let k = self.params.tf as f32;
+                for m in out.iter_mut() {
+                    m.1 += (prior[m.0 as usize] * k) as i32;
+                }
             }
         }
         out.sort_unstable_by(|a, b| b.1.cmp(&a.1));
@@ -782,13 +812,17 @@ impl Searcher {
 
         let mut stand = self.evaluate();
         // An open four (or double four) next move wins unless the opponent can
-        // break it by capture.
+        // break it by capture. The learned evaluation was trained on these
+        // positions with their real outcome, so it gets no extra bonus.
+        let learned = self.board.nn.is_some();
         if self.board.p4count[meu][P4_F4 as usize] > 0 {
             if !captures_on {
                 return MATE - ply as i32 - 3;
             }
-            stand += self.params.tempo_f4;
-        } else if self.board.p4count[meu][P4_B4_F3 as usize] > 0 {
+            if !learned {
+                stand += self.params.tempo_f4;
+            }
+        } else if self.board.p4count[meu][P4_B4_F3 as usize] > 0 && !learned {
             stand += self.params.tempo_f4 / 2;
         }
         if breakable_five {
@@ -873,6 +907,14 @@ impl Searcher {
             return res;
         }
 
+        // Transformer policy at the root (bonus mode).
+        self.prior = None;
+        if self.params.tf > 0 {
+            if let Some(net) = crate::tf::net() {
+                self.prior = Some(Arc::new(net.root_prior(&self.board, self.params.threads.max(1))));
+            }
+        }
+
         // Fallback: best ordered legal move.
         {
             let mut moves = Vec::new();
@@ -907,6 +949,7 @@ impl Searcher {
             h.stop_helpers = self.stop_helpers.clone();
             h.start = self.start;
             h.deadline = self.deadline;
+            h.prior = self.prior.clone();
         }
         let stop_helpers = self.stop_helpers.clone();
         let mut res = std::thread::scope(|sc| {
@@ -978,6 +1021,7 @@ impl Searcher {
                 if let Some((m, s)) = self.partial_best {
                     if res.depth == 0 || (m != res.best && s > prev_score) {
                         res.best = m;
+                        res.score = s;
                     }
                 }
                 break;

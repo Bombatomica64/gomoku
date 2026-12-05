@@ -1,0 +1,270 @@
+"""Train the learned evaluation (see src/nn.rs for the architecture).
+
+    python train.py train samples.bin net.bin [--epochs 8] [--scale 1000]
+    python train.py check samples.bin net.bin   # compare with Rust's samples.bin.eval
+
+samples.bin comes from `Gomoku --dumpnn` (record layout in src/tune.rs).
+"""
+
+import argparse
+import struct
+import sys
+import time
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+D = 32
+Q = 256
+SIDE = 46
+VIEW_ROWS = 3 * SIDE * SIDE
+ROWS = 2 * VIEW_ROWS
+CAPS = 10
+POOL_DIV = 32.0
+REC = np.dtype([("cells", "u1", 361), ("caps", "u1", 2), ("score", "<i4"), ("res", "u1"), ("game", "<u4")])
+assert REC.itemsize == 372
+MATE_BOUND = 1_000_000 - 1000
+
+# Direction vectors (dx, dy), same order as DIR in src/board.rs:
+# +x, +y, +x+y, -x+y.
+DIRS = [(1, 0), (0, 1), (1, 1), (-1, 1)]
+
+
+def slot(i):
+    return i + 4 if i < 0 else i + 3
+
+
+def side_view(key, own, slots):
+    """Same as side_view in src/nn.rs."""
+    bits = 0
+    for k, sl in enumerate(slots):
+        v = (key >> (2 * sl)) & 3
+        if v == own:
+            bits |= 1 << k
+        elif v != 0:
+            return 2 * ((1 << k) - 1) + 2 * bits + (1 if v == 3 else 0)
+    return 30 + bits
+
+
+def view_table(own):
+    return np.array(
+        [side_view(k, own, (3, 2, 1, 0)) * SIDE + side_view(k, own, (4, 5, 6, 7)) for k in range(65536)],
+        dtype=np.int64,
+    )
+
+
+VIEWS = None
+
+
+def views(device):
+    global VIEWS
+    if VIEWS is None:
+        VIEWS = [torch.from_numpy(view_table(o)).to(device) for o in (1, 2)]
+    return VIEWS
+
+
+def indices(cells):
+    """cells: (B, 19, 19) long, 0 empty / 1 own / 2 opponent, [y][x].
+    Returns (B, 361, 8) table rows (4 directions x own/opponent view), exactly
+    as Net::cell_vector in Rust."""
+    b = cells.shape[0]
+    pad = torch.full((b, 27, 27), 3, dtype=torch.long, device=cells.device)
+    pad[:, 4:23, 4:23] = cells
+    keys = []
+    for dx, dy in DIRS:
+        k = torch.zeros((b, 19, 19), dtype=torch.long, device=cells.device)
+        for i in (-4, -3, -2, -1, 1, 2, 3, 4):
+            v = pad[:, 4 + i * dy : 23 + i * dy, 4 + i * dx : 23 + i * dx]
+            k |= v << (2 * slot(i))
+        keys.append(k)
+    keys = torch.stack(keys, dim=-1)  # B, 19, 19, 4
+    own_v, opp_v = views(cells.device)
+    c = cells.unsqueeze(-1)
+    # Cell content relative to the viewer: 0 empty, 1 viewer's stone, 2 other.
+    rel_opp = torch.where(c == 0, c, 3 - c)
+    own = c * SIDE * SIDE + own_v[keys]
+    opp = VIEW_ROWS + rel_opp * SIDE * SIDE + opp_v[keys]
+    return torch.cat([own, opp], dim=-1).reshape(b, 361, 8)
+
+
+class Net(nn.Module):
+    def __init__(self, h=32):
+        super().__init__()
+        # Sums the 8 rows of each cell without materialising them.
+        self.e = nn.EmbeddingBag(ROWS, D, mode="sum")
+        nn.init.normal_(self.e.weight, 0.0, 0.02)
+        self.cell_bias = nn.Parameter(torch.full((D,), 0.25))
+        self.l1 = nn.Linear(D + CAPS, h)
+        self.l2 = nn.Linear(h, 1)
+
+    def forward(self, idx, caps):
+        b = idx.shape[0]
+        f = self.e(idx.reshape(b * 361, -1)).view(b, 361, D) + self.cell_bias
+        # Sum over cells / POOL_DIV, as in nn.rs (a threat lives on a few cells).
+        a = f.clamp(0.0, 1.0).sum(dim=1) / POOL_DIV  # B, D
+        x = torch.cat([a, caps], dim=1)
+        h = self.l1(x).clamp(0.0, 1.0)
+        return self.l2(h).squeeze(1)
+
+
+def caps_onehot(caps):
+    """caps: (B, 2) uint8 -> (B, 10) one-hot of own and opponent pairs (capped at 4)."""
+    c = caps.long().clamp(max=4)
+    out = torch.zeros((caps.shape[0], CAPS), device=caps.device)
+    out.scatter_(1, c[:, :1], 1.0)
+    out.scatter_(1, c[:, 1:] + 5, 1.0)
+    return out
+
+
+def targets(score, res, scale, lam):
+    s = score.float()
+    p_search = torch.sigmoid(s / scale)
+    p_search = torch.where(s > MATE_BOUND, torch.ones_like(p_search), p_search)
+    p_search = torch.where(s < -MATE_BOUND, torch.zeros_like(p_search), p_search)
+    return lam * p_search + (1.0 - lam) * res.float() / 2.0
+
+
+def augment(cells):
+    """Random symmetry of the square (same one for the whole batch)."""
+    k = int(torch.randint(0, 4, (1,)))
+    cells = torch.rot90(cells, k, dims=(1, 2))
+    if torch.rand(1).item() < 0.5:
+        cells = torch.flip(cells, dims=(2,))
+    return cells
+
+
+def batches(data, ids, bs, device, shuffle):
+    order = np.random.permutation(ids) if shuffle else ids
+    for i in range(0, len(order), bs):
+        sel = np.sort(order[i : i + bs])
+        chunk = data[sel]
+        cells = torch.from_numpy(chunk["cells"].astype(np.int64)).to(device).view(-1, 19, 19)
+        caps = torch.from_numpy(chunk["caps"].copy()).to(device)
+        score = torch.from_numpy(chunk["score"].astype(np.int64)).to(device)
+        res = torch.from_numpy(chunk["res"].astype(np.int64)).to(device)
+        yield cells, caps, score, res
+
+
+def evaluate(model, data, ids, args, device):
+    model.eval()
+    tot, n = 0.0, 0
+    with torch.no_grad():
+        for cells, caps, score, res in batches(data, ids, 2048, device, False):
+            logit = model(indices(cells), caps_onehot(caps))
+            t = targets(score, res, args.scale, args.lam)
+            tot += F.binary_cross_entropy_with_logits(logit, t, reduction="sum").item()
+            n += len(t)
+    model.train()
+    return tot / max(n, 1)
+
+
+def export(model, path, scale):
+    m = model
+    with open(path, "wb") as f:
+        f.write(b"GMN2")
+        f.write(struct.pack("<IIf", D, m.l1.out_features, scale))
+        e = torch.round(m.e.weight.detach() * Q).clamp(-32768, 32767).to(torch.int16).cpu().numpy()
+        f.write(e.astype("<i2").tobytes())
+        cb = torch.round(m.cell_bias.detach() * Q).clamp(-32768, 32767).to(torch.int16).cpu().numpy()
+        f.write(cb.astype("<i2").tobytes())
+        f.write(m.l1.weight.detach().cpu().numpy().astype("<f4").tobytes())
+        f.write(m.l1.bias.detach().cpu().numpy().astype("<f4").tobytes())
+        f.write(m.l2.weight.detach().cpu().numpy().reshape(-1).astype("<f4").tobytes())
+        f.write(m.l2.bias.detach().cpu().numpy().astype("<f4").tobytes())
+
+
+def load(path, device):
+    b = open(path, "rb").read()
+    assert b[:4] == b"GMN2"
+    d, h, scale = struct.unpack("<IIf", b[4:16])
+    assert d == D
+    at = 16
+    m = Net(h).to(device)
+
+    def take(n, dt):
+        nonlocal at
+        a = np.frombuffer(b, dtype=dt, count=n, offset=at)
+        at += a.nbytes
+        return torch.from_numpy(a.astype(np.float32)).to(device)
+
+    with torch.no_grad():
+        m.e.weight.copy_(take(ROWS * D, "<i2").view(ROWS, D) / Q)
+        m.cell_bias.copy_(take(D, "<i2") / Q)
+        m.l1.weight.copy_(take(h * (D + CAPS), "<f4").view(h, D + CAPS))
+        m.l1.bias.copy_(take(h, "<f4"))
+        m.l2.weight.copy_(take(h, "<f4").view(1, h))
+        m.l2.bias.copy_(take(1, "<f4"))
+    return m, scale
+
+
+def train(args):
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    data = np.memmap(args.samples, dtype=REC, mode="r")
+    games = data["game"]  # opening key: games sharing an opening stay on one side
+    test = np.nonzero(games % 20 == 0)[0]
+    tr = np.nonzero(games % 20 != 0)[0]
+    print(f"{len(data)} positions, {len(tr)} train / {len(test)} validation, device {device}", flush=True)
+    model = Net(args.hidden).to(device)
+    head = list(model.l1.parameters()) + list(model.l2.parameters()) + [model.cell_bias]
+    opt = torch.optim.AdamW(
+        [{"params": [model.e.weight], "weight_decay": 1e-4}, {"params": head, "weight_decay": 0.0}], lr=args.lr
+    )
+    steps = args.epochs * ((len(tr) + args.batch - 1) // args.batch)
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=args.lr, total_steps=steps, pct_start=0.05)
+    print(f"start: validation loss {evaluate(model, data, test, args, device):.5f}", flush=True)
+    best = None
+    for ep in range(args.epochs):
+        t0 = time.time()
+        tot, n = 0.0, 0
+        for cells, caps, score, res in batches(data, tr, args.batch, device, True):
+            cells = augment(cells)
+            logit = model(indices(cells), caps_onehot(caps))
+            t = targets(score, res, args.scale, args.lam)
+            loss = F.binary_cross_entropy_with_logits(logit, t)
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            opt.step()
+            sched.step()
+            tot += loss.item() * len(t)
+            n += len(t)
+        v = evaluate(model, data, test, args, device)
+        print(f"epoch {ep + 1}: train {tot / n:.5f} validation {v:.5f} ({time.time() - t0:.0f}s)", flush=True)
+        if best is None or v < best:
+            best = v
+            export(model, args.net, args.scale)
+    q, _ = load(args.net, device)
+    print(f"best validation {best:.5f}, after quantization {evaluate(q, data, test, args, device):.5f} -> {args.net}")
+
+
+def check(args):
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    data = np.memmap(args.samples, dtype=REC, mode="r")
+    rust = np.fromfile(args.samples + ".eval", dtype="<f4")
+    n = min(len(rust), 4096)
+    model, _ = load(args.net, device)
+    model.eval()
+    with torch.no_grad():
+        out = []
+        for cells, caps, _, _ in batches(data, np.arange(n), 1024, device, False):
+            out.append(model(indices(cells), caps_onehot(caps)).cpu().numpy())
+    py = np.concatenate(out)
+    diff = np.abs(py - rust[:n])
+    print(f"{n} positions: max |python - rust| = {diff.max():.2e}, mean {diff.mean():.2e}")
+    sys.exit(0 if diff.max() < 1e-3 else 1)
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("mode", choices=["train", "check"])
+    ap.add_argument("samples")
+    ap.add_argument("net")
+    ap.add_argument("--epochs", type=int, default=8)
+    ap.add_argument("--batch", type=int, default=1024)
+    ap.add_argument("--lr", type=float, default=2e-3)
+    ap.add_argument("--hidden", type=int, default=32)
+    ap.add_argument("--scale", type=float, default=1850.0, help="eval units per logit (Texel K of the engine that made the data)")
+    ap.add_argument("--lam", type=float, default=0.75, help="weight of the search score vs the game result")
+    a = ap.parse_args()
+    train(a) if a.mode == "train" else check(a)
