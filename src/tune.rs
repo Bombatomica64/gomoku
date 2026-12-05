@@ -312,9 +312,9 @@ pub fn dump_nn(paths: &[String], out: &str, policy: bool) {
             return;
         }
     };
-    // With a network loaded (GOMOKU_NN), also write its logit for each record
+    // With a network named by GOMOKU_NN, also write its logit for each record
     // to `<out>.eval` (f32 LE), to check the trainer computes the same thing.
-    let net = crate::nn::net();
+    let net = std::env::var_os("GOMOKU_NN").and_then(|_| crate::nn::net());
     let mut evals = net.and_then(|_| std::fs::File::create(format!("{out}.eval")).ok()).map(std::io::BufWriter::new);
     let mut s = Searcher::new(Board::new(Rules::SUBJECT), Params { tt_bits: 1, nn: net.is_some(), ..Params::default() });
     let (mut games, mut n) = (0u32, 0usize);

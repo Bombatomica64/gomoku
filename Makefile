@@ -1,5 +1,5 @@
 NAME     := Gomoku
-SRCS     := $(shell find src -name '*.rs') Cargo.toml
+SRCS     := $(shell find src -name '*.rs') $(wildcard nets/*.bin) Cargo.toml
 CARGO    ?= cargo
 TARGET   := target/release/$(NAME)
 

@@ -66,17 +66,21 @@ pub struct TfOut {
 
 static NET: OnceLock<Option<Tf>> = OnceLock::new();
 
-/// The network from `GOMOKU_TF`, if set and valid.
+/// The network built into the executable (`nets/transformer.bin`).
+static EMBEDDED: &[u8] = include_bytes!("../nets/transformer.bin");
+
+/// The network from `GOMOKU_TF` if set, else the built-in one. Parsed on
+/// first use, so the default engine never pays for it.
 pub fn net() -> Option<&'static Tf> {
     NET.get_or_init(|| {
-        let path = std::env::var("GOMOKU_TF").ok()?;
-        match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| Tf::parse(&b)) {
-            Ok(n) => Some(n),
-            Err(e) => {
-                eprintln!("GOMOKU_TF={path}: {e}");
-                None
+        let (name, parsed) = match std::env::var("GOMOKU_TF") {
+            Ok(path) => {
+                let r = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| Tf::parse(&b));
+                (format!("GOMOKU_TF={path}"), r)
             }
-        }
+            Err(_) => ("built-in transformer".to_string(), Tf::parse(EMBEDDED)),
+        };
+        parsed.map_err(|e| eprintln!("{name}: {e}")).ok()
     })
     .as_ref()
 }
@@ -496,6 +500,15 @@ mod tests {
         assert_eq!(a.policy, b.policy);
         assert_eq!(a.value, b.value);
         assert!(a.policy[9 * N + 9] < -1e3);
+    }
+
+    #[test]
+    fn built_in_network_loads() {
+        let net = Tf::parse(EMBEDDED).expect("nets/transformer.bin");
+        let mut cells = vec![0u8; CELLS];
+        cells[9 * N + 9] = 2;
+        let out = net.forward(&cells, [0, 0], 2);
+        assert!(out.policy.iter().all(|p| p.is_finite()) && out.value.is_finite());
     }
 
     #[test]

@@ -24,8 +24,9 @@
 //! content of the cell itself; those cells are recomputed lazily, only for the
 //! perspective an evaluation asks for.
 //!
-//! Weights are integers for the table (`Q` = 1.0) and floats for the MLP. They
-//! are read once from the file named by the `GOMOKU_NN` environment variable.
+//! Weights are integers for the table (`Q` = 1.0) and floats for the MLP. The
+//! network shipped in `nets/small-nn.bin` is built into the executable; the
+//! `GOMOKU_NN` environment variable names another file to use instead.
 
 use std::sync::OnceLock;
 
@@ -61,17 +62,21 @@ pub struct Net {
 
 static NET: OnceLock<Option<Net>> = OnceLock::new();
 
-/// The network from `GOMOKU_NN`, if set and valid.
+/// The network built into the executable (`nets/small-nn.bin`).
+static EMBEDDED: &[u8] = include_bytes!("../nets/small-nn.bin");
+
+/// The network from `GOMOKU_NN` if set, else the built-in one. Parsed on
+/// first use, so the default (handcrafted) engine never pays for it.
 pub fn net() -> Option<&'static Net> {
     NET.get_or_init(|| {
-        let path = std::env::var("GOMOKU_NN").ok()?;
-        match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| Net::parse(&b)) {
-            Ok(n) => Some(n),
-            Err(e) => {
-                eprintln!("GOMOKU_NN={path}: {e}");
-                None
+        let (name, parsed) = match std::env::var("GOMOKU_NN") {
+            Ok(path) => {
+                let r = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| Net::parse(&b));
+                (format!("GOMOKU_NN={path}"), r)
             }
-        }
+            Err(_) => ("built-in network".to_string(), Net::parse(EMBEDDED)),
+        };
+        parsed.map_err(|e| eprintln!("{name}: {e}")).ok()
     })
     .as_ref()
 }
@@ -315,6 +320,11 @@ mod tests {
     use super::*;
     use crate::board::*;
     use crate::pattern::EMPTY;
+
+    #[test]
+    fn built_in_network_loads() {
+        assert!(Net::parse(EMBEDDED).is_ok(), "nets/small-nn.bin");
+    }
 
     /// Incremental updates (moves, captures, undo) must match a fresh
     /// computation from the board.
