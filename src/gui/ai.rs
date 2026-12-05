@@ -14,7 +14,20 @@ use std::time::Instant;
 
 use gomoku::search::{IterInfo, Params, SearchResult, Searcher};
 
-use super::game::{AiPort, SearchRequest};
+use super::game::{AiPort, Neural, SearchRequest};
+
+/// Root ordering bonus per unit of transformer policy when the guide is on.
+const GUIDE_BONUS: i32 = 3000;
+
+/// Apply the neural-network choice; true if it changed (scores from the two
+/// evaluations do not mix, so the caller clears the transposition table).
+fn set_neural(p: &mut Params, n: Neural) -> bool {
+    let tf = if n.guide { GUIDE_BONUS } else { 0 };
+    let changed = p.nn != n.eval || p.tf != tf;
+    p.nn = n.eval;
+    p.tf = tf;
+    changed
+}
 
 /// Generation 0 is never issued: `wanted == 0` means "nothing".
 const NOTHING: u64 = 0;
@@ -119,7 +132,8 @@ fn run(rx: Receiver<SearchRequest>, shared: Arc<Shared>, threads: usize) {
                 s.abort = shared.abort.clone();
                 s
             });
-            if job.new_game {
+            // Before set_board, which builds the network's state on the board.
+            if set_neural(&mut s.params, job.neural) || job.new_game {
                 s.clear();
             }
             s.set_board(&job.board);
@@ -180,7 +194,7 @@ mod tests {
     #[test]
     fn searches_and_reports_progress() {
         let mut w = AiWorker::spawn(1);
-        w.start(SearchRequest { generation: 1_000_001, board: board(), time_ms: 60, new_game: true });
+        w.start(SearchRequest { generation: 1_000_001, board: board(), time_ms: 60, new_game: true, neural: Default::default() });
         let events = wait_for(&w, |e| matches!(e, AiEvent::Finished { .. }));
         assert!(events.iter().any(|e| matches!(e, AiEvent::Iteration { generation: 1_000_001, .. })));
         match events.last() {
@@ -194,14 +208,31 @@ mod tests {
     }
 
     #[test]
+    fn neural_networks_can_be_switched_on_and_off() {
+        let mut w = AiWorker::spawn(2);
+        for (generation, on) in [(3_000_001, true), (3_000_002, false), (3_000_003, true)] {
+            let neural = Neural { eval: on, guide: on };
+            w.start(SearchRequest { generation, board: board(), time_ms: 60, new_game: false, neural });
+            let events = wait_for(&w, |e| matches!(e, AiEvent::Finished { .. } | AiEvent::Failed { .. }));
+            match events.last() {
+                Some(AiEvent::Finished { generation: g, result, .. }) => {
+                    assert_eq!(*g, generation);
+                    assert!(board().is_legal(result.best, 0), "neural {on}");
+                }
+                _ => panic!("search failed with neural {on}"),
+            }
+        }
+    }
+
+    #[test]
     fn cancel_stops_quickly_and_suppresses_the_result() {
         let mut w = AiWorker::spawn(1);
-        w.start(SearchRequest { generation: 2_000_001, board: board(), time_ms: 5000, new_game: true });
+        w.start(SearchRequest { generation: 2_000_001, board: board(), time_ms: 5000, new_game: true, neural: Default::default() });
         std::thread::sleep(Duration::from_millis(30));
         w.cancel();
         // The next search must start promptly, i.e. the first one stopped.
         let asked = Instant::now();
-        w.start(SearchRequest { generation: 2_000_002, board: board(), time_ms: 50, new_game: false });
+        w.start(SearchRequest { generation: 2_000_002, board: board(), time_ms: 50, new_game: false, neural: Default::default() });
         let events = wait_for(&w, |e| matches!(e, AiEvent::Finished { .. }));
         assert!(asked.elapsed() < Duration::from_millis(1500));
         assert!(!events.iter().any(|e| matches!(e, AiEvent::Finished { generation: 2_000_001, .. })));

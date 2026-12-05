@@ -5,6 +5,7 @@ use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::radio::RadioGroup;
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, IconName, Selectable, Sizable, StyledExt};
 use gpui_kit::{div, Context, InteractiveElement, IntoElement, ParentElement, Styled, Window};
 
@@ -107,6 +108,35 @@ impl GomokuApp {
                             }
                         })),
                 ),
+            )
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(section("Neural networks (bonus)"))
+                    .child(
+                        Switch::new("neural-eval")
+                            .label("Learned evaluation")
+                            .checked(settings.neural.eval)
+                            .tooltip("Score positions with a small network trained on self-play")
+                            .on_change(cx.listener(|this, on: &bool, _, cx| {
+                                this.settings.neural.eval = *on;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Switch::new("neural-guide")
+                            .label("Transformer move guide")
+                            .checked(settings.neural.guide)
+                            .tooltip("Try first the moves a policy/value transformer prefers")
+                            .on_change(cx.listener(|this, on: &bool, _, cx| {
+                                this.settings.neural.guide = *on;
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().text_sm().text_color(theme.muted_foreground).child(
+                        "Off by default: the AI uses its handcrafted evaluation, tuned on self-play. \
+                         The Min-Max search is the same either way.",
+                    )),
             )
             .child(
                 h_flex().justify_end().child(

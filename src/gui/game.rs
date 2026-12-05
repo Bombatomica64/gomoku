@@ -60,16 +60,27 @@ pub enum Controller {
     Ai,
 }
 
+/// Optional neural networks (bonus). Off, the AI uses the handcrafted,
+/// Texel-tuned evaluation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Neural {
+    /// Evaluate positions with the small learned network (`nets/small-nn.bin`).
+    pub eval: bool,
+    /// Order the root moves with the transformer's policy (`nets/transformer.bin`).
+    pub guide: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GameSettings {
     pub mode: Mode,
     pub time_ms: u64,
     pub rules: Rules,
+    pub neural: Neural,
 }
 
 impl Default for GameSettings {
     fn default() -> Self {
-        GameSettings { mode: Mode::HumanVsAi, time_ms: DEFAULT_TIME_MS, rules: Rules::SUBJECT }
+        GameSettings { mode: Mode::HumanVsAi, time_ms: DEFAULT_TIME_MS, rules: Rules::SUBJECT, neural: Neural::default() }
     }
 }
 
@@ -119,6 +130,7 @@ pub struct SearchRequest {
     pub time_ms: u64,
     /// First request of a new game: the worker clears its transposition table.
     pub new_game: bool,
+    pub neural: Neural,
 }
 
 /// The engine seam: the real implementation is the worker thread in `ai.rs`.
@@ -532,6 +544,7 @@ impl Game {
             board: self.board.clone(),
             time_ms: self.settings.time_ms,
             new_game: std::mem::take(&mut self.fresh),
+            neural: self.settings.neural,
         });
     }
 

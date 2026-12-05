@@ -97,9 +97,16 @@ impl GameView {
         let palette = BoardPalette::for_theme(theme);
         let mode = game.settings().mode;
         let rules = if game.settings().rules.captures { "Subject rules" } else { "Freestyle" };
+        let neural = game.settings().neural;
+        let nets = match (neural.eval, neural.guide) {
+            (false, false) => "",
+            (true, false) => " · Learned eval",
+            (false, true) => " · Transformer guide",
+            (true, true) => " · Learned eval + guide",
+        };
         let mut col =
             v_flex().gap_3().child(h_flex().justify_between().child(section_title("Players", cx)).child(
-                div().text_xs().text_color(theme.muted_foreground).child(format!("{} · {}", mode.label(), rules)),
+                div().text_xs().text_color(theme.muted_foreground).child(format!("{} · {}{}", mode.label(), rules, nets)),
             ));
         for player in [BLACK, WHITE] {
             let who = match (game.controller(player), mode) {
