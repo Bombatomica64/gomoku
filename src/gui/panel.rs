@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use gomoku::board::{pos_name, Pos, BLACK, WHITE};
 use gomoku::search::{score_str, IterInfo};
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::description_list::DescriptionList;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -20,7 +20,7 @@ use gpui_kit::{
 };
 
 use super::board_view::HEAT_LABELS;
-use super::game::{player_name, Controller, Mode, Purpose, CAPTURE_GOAL};
+use super::game::{player_name, Choice, Mode, Opening, Purpose, CAPTURE_GOAL};
 use super::game_view::{GameView, CONTEXT};
 use super::palette::BoardPalette;
 use super::{NewGame, Suggest, TogglePause, Undo};
@@ -79,6 +79,7 @@ impl GameView {
                     .p_4()
                     .gap_4()
                     .child(self.render_players(cx))
+                    .when_some(self.render_choice(cx), |col, choice| col.child(choice))
                     .child(Separator::horizontal())
                     .child(self.render_timer(cx))
                     .child(Separator::horizontal())
@@ -97,6 +98,10 @@ impl GameView {
         let palette = BoardPalette::for_theme(theme);
         let mode = game.settings().mode;
         let rules = if game.settings().rules.captures { "Subject rules" } else { "Freestyle" };
+        let opening = match game.settings().opening {
+            Opening::Standard => String::new(),
+            o => format!(" · {}", o.label()),
+        };
         let neural = game.settings().neural;
         let nets = match (neural.eval, neural.guide) {
             (false, false) => "",
@@ -106,21 +111,15 @@ impl GameView {
         };
         let mut col =
             v_flex().gap_3().child(h_flex().justify_between().child(section_title("Players", cx)).child(
-                div().text_xs().text_color(theme.muted_foreground).child(format!("{} · {}{}", mode.label(), rules, nets)),
+                div().text_xs().text_color(theme.muted_foreground).child(format!("{} · {}{}{}", mode.label(), rules, opening, nets)),
             ));
+        if let Some(note) = game.opening_note() {
+            col = col.child(div().text_sm().text_color(theme.muted_foreground).child(note));
+        }
+        let decided = game.colours_decided();
         for player in [BLACK, WHITE] {
-            let who = match (game.controller(player), mode) {
-                (Controller::Ai, _) => "AI",
-                (Controller::Human, Mode::Hotseat) => {
-                    if player == BLACK {
-                        "Player 1"
-                    } else {
-                        "Player 2"
-                    }
-                }
-                (Controller::Human, _) => "You",
-            };
-            let to_move = !game.is_over() && game.side() == player;
+            let who = if decided { game.player_label(player) } else { "not chosen yet" };
+            let to_move = decided && !game.is_over() && game.side() == player;
             let pairs = game.board().captures[player as usize];
             let color = if player == BLACK { palette.black_stone } else { palette.white_stone };
             let row = v_flex()
@@ -176,6 +175,7 @@ impl GameView {
             let label = match t.purpose {
                 Purpose::Move => format!("{} is thinking…", player_name(t.side)),
                 Purpose::Suggest => format!("Looking for a move for {}…", player_name(t.side)),
+                Purpose::Choose => "The AI is choosing its colour…".to_string(),
             };
             col = col
                 .child(h_flex().gap_2().items_center().child(Spinner::new().small()).child(big(format!("{ms} ms"))))
@@ -184,10 +184,17 @@ impl GameView {
             let what = match r.purpose {
                 Purpose::Move => format!("Last AI move: {}, move {}", player_name(r.side), r.move_number),
                 Purpose::Suggest => format!("Suggestion for move {}", r.move_number),
+                Purpose::Choose => "Colour choice (swap opening)".to_string(),
             };
             col = col
                 .child(big(format!("{} ms", r.elapsed_ms)))
                 .child(div().text_sm().text_color(theme.muted_foreground).child(what));
+        } else if game.ai_opening_stones() > 0 {
+            let n = game.ai_opening_stones();
+            col = col.child(big("— ms".into())).child(div().text_sm().text_color(theme.muted_foreground).child(format!(
+                "The AI placed {n} opening stone{} instantly, by static evaluation; timed searches start after the colour choice.",
+                if n == 1 { "" } else { "s" }
+            )));
         } else {
             col = col
                 .child(big("— ms".into()))
@@ -204,6 +211,32 @@ impl GameView {
             )));
         }
         col
+    }
+
+    /// Swap openings: the colour decision, when it is a human's to make.
+    fn render_choice(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let options = self.game.pending_choice()?;
+        let theme = cx.theme().clone();
+        let mut buttons = h_flex().gap_2().flex_wrap();
+        for (i, choice) in options.into_iter().enumerate() {
+            let button = Button::new(("swap-choice", i)).label(choice.label()).small();
+            let button = if choice == Choice::PlaceTwo { button } else { button.primary() };
+            buttons = buttons.child(button.on_click(cx.listener(move |this, _, _, cx| this.choose(choice, cx))));
+        }
+        Some(
+            v_flex()
+                .gap_2()
+                .p_3()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.primary)
+                .child(div().text_sm().font_semibold().child(self.game.headline()))
+                .child(div().text_xs().text_color(theme.muted_foreground).child(
+                    "White moves next. Pick the side you think is better in this position.",
+                ))
+                .child(buttons)
+                .into_any_element(),
+        )
     }
 
     fn render_commands(&self, cx: &mut Context<Self>) -> impl IntoElement {

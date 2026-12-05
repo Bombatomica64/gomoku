@@ -494,6 +494,17 @@ impl Searcher {
                     add(c, &mut cands, &mut self.mark);
                 }
             }
+            // Pro opening: Black's second stone must stay away from the centre,
+            // where few cells near the stones are legal; offer the nearest ring.
+            if b.rules.pro > 0 && b.ply() == 2 {
+                let r = b.rules.pro as usize;
+                for c in all_positions() {
+                    let d = king_distance(c, center());
+                    if b.cells[c as usize] == EMPTY && (r..=r + 1).contains(&d) {
+                        add(c, &mut cands, &mut self.mark);
+                    }
+                }
+            }
         }
 
         for &c in &cands {
@@ -1152,5 +1163,23 @@ mod tests {
         let r = best(&b);
         assert_ne!(r.best, pos(8, 9));
         assert!(b.is_legal(r.best, BLACK));
+    }
+
+    #[test]
+    fn pro_opening_restricts_black_and_the_search_obeys() {
+        for radius in [3u8, 4] {
+            let mut b = Board::new(Rules::SUBJECT.with_pro(radius));
+            assert!(!b.is_legal(pos(3, 3), BLACK), "first stone must be the centre");
+            assert!(b.is_legal(center(), BLACK));
+            b.make(center());
+            b.make(pos(10, 10));
+            assert!(!b.is_legal(pos(11, 11), BLACK), "too close to the centre");
+            assert!(b.is_legal(pos(9 + radius as usize, 9), BLACK));
+            let r = best(&b);
+            assert!(b.is_legal(r.best, BLACK), "radius {radius}: {}", pos_name(r.best));
+            assert!(king_distance(r.best, center()) >= radius as usize);
+            b.make(r.best);
+            assert!(b.is_legal(pos(8, 8), WHITE), "no restriction afterwards");
+        }
     }
 }

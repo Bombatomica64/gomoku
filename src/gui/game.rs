@@ -7,8 +7,10 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use gomoku::board::{all_positions, pos_name, Board, Pos, Rules, Status, WinKind, BLACK, NO_POS, WHITE};
-use gomoku::search::{IterInfo, SearchResult};
+use gomoku::board::{
+    all_positions, center, king_distance, pos_name, Board, Pos, Rules, Status, WinKind, BLACK, NO_POS, WHITE,
+};
+use gomoku::search::{IterInfo, Params, SearchResult, Searcher};
 
 /// Allowed thinking times; the subject requires an average below 500 ms.
 pub const TIME_CHOICES: [u64; 3] = [100, 250, 450];
@@ -39,19 +41,119 @@ impl Mode {
 
     pub fn description(self) -> &'static str {
         match self {
-            Mode::HumanVsAi => "You play Black and move first.",
-            Mode::AiVsHuman => "The AI plays Black and opens; you play White.",
+            Mode::HumanVsAi => "You open (Black, unless a swap opening changes colours).",
+            Mode::AiVsHuman => "The AI opens; you answer.",
             Mode::Hotseat => "Two players share the board. Ask the AI for a hint at any time.",
             Mode::AiVsAi => "Watch the AI play both sides. Pause to inspect a position.",
         }
     }
 
-    pub fn controller(self, player: u8) -> Controller {
-        match (self, player) {
-            (Mode::HumanVsAi, BLACK) | (Mode::AiVsHuman, WHITE) | (Mode::Hotseat, _) => Controller::Human,
+    /// Who sits in each seat (the first seat opens the game).
+    pub fn controller(self, seat: Seat) -> Controller {
+        match (self, seat) {
+            (Mode::HumanVsAi, Seat::First) | (Mode::AiVsHuman, Seat::Second) | (Mode::Hotseat, _) => Controller::Human,
             _ => Controller::Ai,
         }
     }
+}
+
+/// The two players, independent of colour: the first seat opens the game.
+/// Colours follow the seats (first = Black) unless a swap opening changes them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Seat {
+    First,
+    Second,
+}
+
+impl Seat {
+    pub fn other(self) -> Seat {
+        match self {
+            Seat::First => Seat::Second,
+            Seat::Second => Seat::First,
+        }
+    }
+}
+
+/// Opening rule (the subject's suggested bonus: Standard, Pro, Swap, Swap2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Opening {
+    Standard,
+    Pro,
+    LongPro,
+    Swap,
+    Swap2,
+}
+
+impl Opening {
+    pub const ALL: [Opening; 5] = [Opening::Standard, Opening::Pro, Opening::LongPro, Opening::Swap, Opening::Swap2];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Opening::Standard => "Standard",
+            Opening::Pro => "Pro",
+            Opening::LongPro => "Long Pro",
+            Opening::Swap => "Swap",
+            Opening::Swap2 => "Swap2",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Opening::Standard => "No restriction: Black plays anywhere.",
+            Opening::Pro => "Black opens on the centre; Black's second stone goes at least 3 intersections from it.",
+            Opening::LongPro => "Like Pro, but Black's second stone goes at least 4 intersections from the centre.",
+            Opening::Swap => "The opener places three stones (two Black, one White); the other player picks a colour.",
+            Opening::Swap2 => {
+                "The opener places three stones; the other player picks a colour, or places two more \
+                 and lets the opener pick."
+            }
+        }
+    }
+
+    /// Distance the Pro rule imposes on Black's second stone (0 = none).
+    pub fn pro_radius(self) -> u8 {
+        match self {
+            Opening::Pro => 3,
+            Opening::LongPro => 4,
+            _ => 0,
+        }
+    }
+
+    fn is_swap(self) -> bool {
+        matches!(self, Opening::Swap | Opening::Swap2)
+    }
+}
+
+/// A colour decision in a swap opening.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Choice {
+    Black,
+    White,
+    /// Swap2 only: place two more stones (White, then Black) and let the
+    /// opener choose.
+    PlaceTwo,
+}
+
+impl Choice {
+    pub fn label(self) -> &'static str {
+        match self {
+            Choice::Black => "Play Black",
+            Choice::White => "Play White",
+            Choice::PlaceTwo => "Place two more stones",
+        }
+    }
+}
+
+/// Where the game stands with respect to the opening rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// `by` places opening stones (colours alternate as usual) until `total`
+    /// stones are on the board.
+    Place { by: Seat, total: usize },
+    /// `by` decides the colours.
+    Choose { by: Seat, can_place_two: bool },
+    /// Normal play.
+    Play,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,12 +177,19 @@ pub struct GameSettings {
     pub mode: Mode,
     pub time_ms: u64,
     pub rules: Rules,
+    pub opening: Opening,
     pub neural: Neural,
 }
 
 impl Default for GameSettings {
     fn default() -> Self {
-        GameSettings { mode: Mode::HumanVsAi, time_ms: DEFAULT_TIME_MS, rules: Rules::SUBJECT, neural: Neural::default() }
+        GameSettings {
+            mode: Mode::HumanVsAi,
+            time_ms: DEFAULT_TIME_MS,
+            rules: Rules::SUBJECT,
+            opening: Opening::Standard,
+            neural: Neural::default(),
+        }
     }
 }
 
@@ -99,6 +208,12 @@ pub enum MoveError {
     AiToMove,
     Occupied,
     DoubleThree,
+    /// A colour has to be chosen before any stone is placed.
+    ChooseColour,
+    /// Pro: the first stone goes on the centre.
+    ProCentre,
+    /// Pro: Black's second stone must be this far from the centre.
+    ProDistance(u8),
 }
 
 impl MoveError {
@@ -109,6 +224,11 @@ impl MoveError {
             MoveError::AiToMove => "Wait for the AI to play.".into(),
             MoveError::Occupied => format!("{at} is already occupied."),
             MoveError::DoubleThree => format!("{at} is forbidden: it would create two free threes."),
+            MoveError::ChooseColour => "Choose the colours first.".into(),
+            MoveError::ProCentre => format!("Pro opening: the first stone goes on the centre ({}).", pos_name(center())),
+            MoveError::ProDistance(r) => {
+                format!("Pro opening: Black's second stone must be at least {r} intersections from the centre.")
+            }
         }
     }
 }
@@ -120,6 +240,8 @@ pub enum Purpose {
     Move,
     /// The result is shown as a hint for the human to move.
     Suggest,
+    /// Swap opening: the AI decides its colour from the search score.
+    Choose,
 }
 
 /// A request for the AI worker.
@@ -218,6 +340,11 @@ pub struct Game {
     ai_times: Vec<u64>,
     paused: bool,
     fresh: bool,
+    /// Swap decisions: [0] after the first three stones (second seat),
+    /// [1] after the Swap2 extra stones (first seat).
+    choices: [Option<Choice>; 2],
+    /// Swap-opening stones the AI placed (instantly, without a search).
+    ai_opening_stones: u8,
 }
 
 impl Game {
@@ -225,7 +352,7 @@ impl Game {
         let settings = GameSettings { time_ms: settings.time_ms.min(MAX_TIME_MS), ..settings };
         let mut game = Game {
             settings,
-            board: Board::new(settings.rules),
+            board: Board::new(settings.rules.with_pro(settings.opening.pro_radius())),
             status: Status::Ongoing,
             port,
             thinking: None,
@@ -237,6 +364,8 @@ impl Game {
             ai_times: Vec::new(),
             paused: false,
             fresh: true,
+            choices: [None, None],
+            ai_opening_stones: 0,
         };
         game.advance();
         game
@@ -256,8 +385,118 @@ impl Game {
     pub fn side(&self) -> u8 {
         self.board.side
     }
+    /// Who plays this colour.
     pub fn controller(&self, player: u8) -> Controller {
-        self.settings.mode.controller(player)
+        self.settings.mode.controller(self.seat_of(player))
+    }
+
+    /// The seat playing Black: the first seat unless a swap decided otherwise.
+    fn black_seat(&self) -> Seat {
+        match self.choices {
+            [Some(Choice::Black), _] | [Some(Choice::PlaceTwo), Some(Choice::White)] => Seat::Second,
+            _ => Seat::First,
+        }
+    }
+
+    fn seat_of(&self, player: u8) -> Seat {
+        if player == BLACK {
+            self.black_seat()
+        } else {
+            self.black_seat().other()
+        }
+    }
+
+    /// The opening phase the game is in.
+    pub fn phase(&self) -> Phase {
+        if !self.settings.opening.is_swap() {
+            return Phase::Play;
+        }
+        let swap2 = self.settings.opening == Opening::Swap2;
+        let ply = self.board.ply();
+        if ply < 3 {
+            return Phase::Place { by: Seat::First, total: 3 };
+        }
+        match self.choices {
+            [None, _] => Phase::Choose { by: Seat::Second, can_place_two: swap2 },
+            [Some(Choice::PlaceTwo), second] => {
+                if ply < 5 {
+                    Phase::Place { by: Seat::Second, total: 5 }
+                } else if second.is_none() {
+                    Phase::Choose { by: Seat::First, can_place_two: false }
+                } else {
+                    Phase::Play
+                }
+            }
+            _ => Phase::Play,
+        }
+    }
+
+    /// The seat that acts now (places a stone, chooses, or moves).
+    fn actor(&self) -> Seat {
+        match self.phase() {
+            Phase::Place { by, .. } | Phase::Choose { by, .. } => by,
+            Phase::Play => self.seat_of(self.side()),
+        }
+    }
+
+    /// "You", "AI", "Player 1", "Player 2" for a seat.
+    fn seat_name(&self, seat: Seat) -> &'static str {
+        match (self.settings.mode.controller(seat), self.settings.mode, seat) {
+            (Controller::Human, Mode::Hotseat, Seat::First) => "Player 1",
+            (Controller::Human, Mode::Hotseat, Seat::Second) => "Player 2",
+            (Controller::Human, _, _) => "You",
+            (Controller::Ai, Mode::AiVsAi, Seat::First) => "AI 1",
+            (Controller::Ai, Mode::AiVsAi, Seat::Second) => "AI 2",
+            (Controller::Ai, _, _) => "AI",
+        }
+    }
+
+    /// Who plays this colour, by name.
+    pub fn player_label(&self, player: u8) -> &'static str {
+        self.seat_name(self.seat_of(player))
+    }
+
+    /// False during a swap opening, while it is not yet known who plays which colour.
+    pub fn colours_decided(&self) -> bool {
+        self.phase() == Phase::Play
+    }
+
+    /// What happens in the swap opening right now, e.g. "AI places the opening stones (2/3)".
+    pub fn opening_note(&self) -> Option<String> {
+        let verb = |seat: Seat, v: &str| {
+            let name = self.seat_name(seat);
+            if name == "You" { format!("{name} {v}") } else { format!("{name} {v}s") }
+        };
+        match self.phase() {
+            Phase::Place { by, total } => Some(format!(
+                "{} the opening stones ({}/{total}); colours are chosen next.",
+                verb(by, "place"),
+                self.board.ply()
+            )),
+            Phase::Choose { by, .. } => Some(format!("{} the colours.", verb(by, "choose"))),
+            Phase::Play => None,
+        }
+    }
+
+    /// Opening stones the AI placed without a search (swap openings).
+    pub fn ai_opening_stones(&self) -> u8 {
+        self.ai_opening_stones
+    }
+
+    /// The options to offer when a human has to decide the colours.
+    pub fn pending_choice(&self) -> Option<Vec<Choice>> {
+        match self.phase() {
+            Phase::Choose { by, can_place_two }
+                if !self.is_over() && self.settings.mode.controller(by) == Controller::Human =>
+            {
+                let mut options = vec![Choice::Black, Choice::White];
+                if can_place_two {
+                    options.push(Choice::PlaceTwo);
+                }
+                Some(options)
+            }
+            _ => None,
+        }
     }
     pub fn thinking(&self) -> Option<&Thinking> {
         self.thinking.as_ref()
@@ -294,8 +533,11 @@ impl Game {
         self.thinking.is_some() || self.flash(now).is_some() || self.notice(now).is_some()
     }
 
+    /// A human may place a stone now.
     pub fn human_to_move(&self) -> bool {
-        !self.is_over() && self.controller(self.side()) == Controller::Human
+        !self.is_over()
+            && !matches!(self.phase(), Phase::Choose { .. })
+            && self.settings.mode.controller(self.actor()) == Controller::Human
     }
 
     pub fn can_suggest(&self) -> bool {
@@ -332,15 +574,37 @@ impl Game {
             Status::Win(p, WinKind::Five) => format!("{} wins by five", player_name(p)),
             Status::Win(p, WinKind::Capture) => format!("{} wins by capture (10 stones)", player_name(p)),
             Status::Draw => "Draw: the board is full".into(),
-            Status::Ongoing => {
-                let side = self.side();
-                let who = match self.controller(side) {
-                    Controller::Human if self.settings.mode == Mode::Hotseat => "",
-                    Controller::Human => " (you)",
-                    Controller::Ai => " (AI)",
-                };
-                format!("{}{} to move", player_name(side), who)
-            }
+            Status::Ongoing => match self.phase() {
+                Phase::Place { by, total } => format!(
+                    "{}: opening stone {} of {} ({})",
+                    self.seat_name(by),
+                    self.board.ply() + 1,
+                    total,
+                    player_name(self.side())
+                ),
+                Phase::Choose { by, .. } => match self.settings.mode.controller(by) {
+                    Controller::Human if self.settings.mode == Mode::Hotseat => {
+                        format!("{}: choose your colour", self.seat_name(by))
+                    }
+                    Controller::Human => "Choose your colour".into(),
+                    Controller::Ai => "The AI is choosing its colour".into(),
+                },
+                Phase::Play => {
+                    let side = self.side();
+                    let who = match self.controller(side) {
+                        Controller::Human if self.settings.mode == Mode::Hotseat => {
+                            if self.settings.opening.is_swap() {
+                                format!(" ({})", self.player_label(side))
+                            } else {
+                                String::new()
+                            }
+                        }
+                        Controller::Human => " (you)".into(),
+                        Controller::Ai => " (AI)".into(),
+                    };
+                    format!("{}{} to move", player_name(side), who)
+                }
+            },
         }
     }
 
@@ -369,16 +633,50 @@ impl Game {
         if self.is_over() {
             return Err(MoveError::GameOver);
         }
-        if self.controller(self.side()) == Controller::Ai {
+        if matches!(self.phase(), Phase::Choose { .. }) {
+            return Err(if self.pending_choice().is_some() { MoveError::ChooseColour } else { MoveError::AiToMove });
+        }
+        if self.settings.mode.controller(self.actor()) == Controller::Ai {
             return Err(MoveError::AiToMove);
         }
         if self.board.at(at) != gomoku::pattern::EMPTY {
             return Err(MoveError::Occupied);
         }
+        if !self.board.opening_allows(at) {
+            return Err(if self.board.ply() == 0 {
+                MoveError::ProCentre
+            } else {
+                MoveError::ProDistance(self.board.rules.pro)
+            });
+        }
         if !self.board.is_legal(at, self.side()) {
             return Err(MoveError::DoubleThree);
         }
         Ok(())
+    }
+
+    /// A human's colour decision in a swap opening.
+    pub fn choose(&mut self, choice: Choice) -> bool {
+        if !self.pending_choice().is_some_and(|options| options.contains(&choice)) {
+            return false;
+        }
+        self.record_choice(choice);
+        true
+    }
+
+    fn record_choice(&mut self, choice: Choice) {
+        let Phase::Choose { by, .. } = self.phase() else { return };
+        let slot = if self.choices[0].is_none() { 0 } else { 1 };
+        self.choices[slot] = Some(choice);
+        let text = match choice {
+            Choice::PlaceTwo => format!("{} places two more stones.", self.seat_name(by)),
+            Choice::Black | Choice::White => {
+                let colour = if choice == Choice::Black { "Black" } else { "White" };
+                format!("{} plays {colour}.", self.seat_name(by))
+            }
+        };
+        self.set_notice(text, Tone::Neutral);
+        self.advance();
     }
 
     /// Ask the AI for the best move of the human to move (hotseat hint).
@@ -414,12 +712,22 @@ impl Game {
 
     fn undo_target(&self) -> Option<usize> {
         let ply = self.board.ply();
+        // A swap opening is final once the colours are decided: undo stops there.
+        let floor = if !self.settings.opening.is_swap() {
+            0
+        } else if self.phase() != Phase::Play {
+            return None;
+        } else if self.choices[0] == Some(Choice::PlaceTwo) {
+            5
+        } else {
+            3
+        };
         match self.settings.mode {
-            Mode::Hotseat | Mode::AiVsAi => ply.checked_sub(1),
+            Mode::Hotseat | Mode::AiVsAi => ply.checked_sub(1).filter(|&t| t >= floor),
             Mode::HumanVsAi | Mode::AiVsHuman => {
                 // Undo back to the position before the human's last move.
-                let human = if self.settings.mode == Mode::HumanVsAi { BLACK } else { WHITE } as usize;
-                (0..ply).rev().find(|t| t % 2 == human)
+                let human = if self.controller(BLACK) == Controller::Human { BLACK } else { WHITE } as usize;
+                (floor..ply).rev().find(|t| t % 2 == human)
             }
         }
     }
@@ -471,8 +779,16 @@ impl Game {
         }
         candidates.truncate(5);
         let overlay = Overlay { side, candidates, pv: result.pv.clone() };
+        let score = result.score;
         self.report =
             Some(AiReport { purpose: thinking.purpose, side, move_number: self.move_number(), elapsed_ms, result });
+        if thinking.purpose == Purpose::Choose {
+            // The score is White's (White moves next): take the better colour.
+            self.ai_times.push(elapsed_ms);
+            self.overlay = Some(overlay);
+            self.record_choice(if score > 0 { Choice::White } else { Choice::Black });
+            return true;
+        }
         if best == NO_POS {
             self.set_notice("The AI found no legal move.".into(), Tone::Danger);
             return true;
@@ -487,6 +803,7 @@ impl Game {
                 self.overlay = Some(overlay);
                 self.set_notice(format!("Suggested move: {}", pos_name(best)), Tone::Neutral);
             }
+            Purpose::Choose => unreachable!("handled above"),
         }
         true
     }
@@ -498,7 +815,9 @@ impl Game {
         }
         let purpose = self.thinking.take().map(|t| t.purpose);
         self.set_notice("The AI failed to search this position.".into(), Tone::Danger);
-        if purpose == Some(Purpose::Move) {
+        if purpose == Some(Purpose::Choose) {
+            self.record_choice(Choice::Black);
+        } else if purpose == Some(Purpose::Move) {
             let best = self.fallback_move();
             if best != NO_POS {
                 self.apply_move(best, None);
@@ -527,12 +846,56 @@ impl Game {
         self.advance();
     }
 
-    /// Start the AI if it is its turn.
+    /// Let the AI act if it is its turn: place an opening stone, choose its
+    /// colour, or search a move.
     fn advance(&mut self) {
-        if !self.is_over() && !self.paused && self.thinking.is_none() && self.controller(self.side()) == Controller::Ai
-        {
-            self.start_search(Purpose::Move);
+        if self.is_over() || self.paused || self.thinking.is_some() {
+            return;
         }
+        let phase = self.phase();
+        if self.settings.mode.controller(self.actor()) != Controller::Ai {
+            return;
+        }
+        match phase {
+            Phase::Place { .. } => {
+                let at = self.balanced_stone();
+                if at != NO_POS {
+                    self.ai_opening_stones += 1;
+                    self.apply_move(at, None);
+                }
+            }
+            Phase::Choose { .. } => self.start_search(Purpose::Choose),
+            Phase::Play => self.start_search(Purpose::Move),
+        }
+    }
+
+    /// A swap-opening stone placed by the AI: the opener wants the other player
+    /// to have no good choice, so it keeps the position level. Among the
+    /// central cells it picks one of the few whose static evaluation is
+    /// closest to zero (randomly, for variety).
+    fn balanced_stone(&self) -> Pos {
+        let side = self.side();
+        let mut s = Searcher::new(self.board.clone(), Params { tt_bits: 10, ..Params::default() });
+        let mut scored = Vec::new();
+        for p in all_positions() {
+            if king_distance(p, center()) > 2 || self.board.at(p) != gomoku::pattern::EMPTY {
+                continue;
+            }
+            if !self.board.is_legal(p, side) {
+                continue;
+            }
+            s.board.make(p);
+            let e = s.evaluate().abs();
+            s.board.unmake();
+            scored.push((e, p));
+        }
+        scored.sort();
+        let pool = scored.len().min(3);
+        if pool == 0 {
+            return self.fallback_move();
+        }
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos());
+        scored[nanos.unwrap_or(0) as usize % pool].1
     }
 
     fn start_search(&mut self, purpose: Purpose) {
@@ -608,6 +971,100 @@ mod tests {
 
     fn last_generation(log: &Rc<RefCell<Log>>) -> u64 {
         log.borrow().started.last().expect("a search was started").generation
+    }
+
+    fn game_with(mode: Mode, opening: Opening) -> (Game, Rc<RefCell<Log>>) {
+        let log = Rc::new(RefCell::new(Log::default()));
+        let settings = GameSettings { mode, opening, ..GameSettings::default() };
+        (Game::new(settings, Box::new(FakePort(log.clone()))), log)
+    }
+
+    fn scored(best: Pos, score: i32) -> SearchResult {
+        SearchResult { score, ..result(best) }
+    }
+
+    #[test]
+    fn swap_human_opens_and_the_ai_picks_the_better_colour() {
+        let (mut g, log) = game_with(Mode::HumanVsAi, Opening::Swap);
+        for (i, at) in [pos(9, 9), pos(10, 10), pos(8, 10)].into_iter().enumerate() {
+            assert_eq!(g.phase(), Phase::Place { by: Seat::First, total: 3 });
+            assert!(g.human_to_move(), "the opener places all three stones ({i})");
+            g.play(at).unwrap();
+        }
+        assert_eq!(g.phase(), Phase::Choose { by: Seat::Second, can_place_two: false });
+        assert!(g.pending_choice().is_none(), "the AI chooses");
+        assert_eq!(g.play(pos(3, 3)), Err(MoveError::AiToMove));
+        let req = log.borrow().started.last().map(|r| r.generation).unwrap();
+        assert_eq!(g.thinking().map(|t| t.purpose), Some(Purpose::Choose));
+        // White (to move) scores +200: the AI takes White and moves at once.
+        assert!(g.on_result(req, scored(pos(11, 11), 200), 90));
+        assert_eq!(g.phase(), Phase::Play);
+        assert_eq!(g.controller(WHITE), Controller::Ai);
+        assert_eq!(g.controller(BLACK), Controller::Human);
+        assert_eq!(g.player_label(BLACK), "You");
+        assert_eq!(g.thinking().map(|t| t.purpose), Some(Purpose::Move));
+        assert!(!g.can_undo(), "the swap is final");
+    }
+
+    #[test]
+    fn swap_ai_opener_places_level_stones_and_human_chooses() {
+        let (mut g, log) = game_with(Mode::AiVsHuman, Opening::Swap);
+        assert_eq!(g.board().ply(), 3, "the AI placed its three stones");
+        assert!(log.borrow().started.is_empty(), "without searching");
+        for p in all_positions().filter(|&p| g.board().at(p) != gomoku::pattern::EMPTY) {
+            assert!(king_distance(p, center()) <= 2);
+        }
+        assert_eq!(g.pending_choice(), Some(vec![Choice::Black, Choice::White]));
+        assert!(!g.colours_decided());
+        assert_eq!(g.ai_opening_stones(), 3);
+        assert_eq!(g.opening_note().as_deref(), Some("You choose the colours."));
+        assert_eq!(g.play(pos(3, 3)), Err(MoveError::ChooseColour));
+        assert!(g.choose(Choice::Black));
+        assert!(g.colours_decided());
+        assert_eq!(g.opening_note(), None);
+        assert_eq!(g.controller(BLACK), Controller::Human);
+        // White (the AI) moves next.
+        assert_eq!(g.thinking().map(|t| t.purpose), Some(Purpose::Move));
+        assert!(!g.choose(Choice::White), "no second choice");
+    }
+
+    #[test]
+    fn swap2_place_two_hands_the_choice_back() {
+        let (mut g, _) = game_with(Mode::Hotseat, Opening::Swap2);
+        for at in [pos(9, 9), pos(10, 10), pos(8, 10)] {
+            g.play(at).unwrap();
+        }
+        assert_eq!(g.pending_choice(), Some(vec![Choice::Black, Choice::White, Choice::PlaceTwo]));
+        assert!(g.choose(Choice::PlaceTwo));
+        assert_eq!(g.phase(), Phase::Place { by: Seat::Second, total: 5 });
+        g.play(pos(11, 9)).unwrap();
+        g.play(pos(7, 11)).unwrap();
+        assert_eq!(g.phase(), Phase::Choose { by: Seat::First, can_place_two: false });
+        assert!(g.headline().starts_with("Player 1"));
+        assert!(g.choose(Choice::White));
+        assert_eq!(g.player_label(WHITE), "Player 1");
+        assert_eq!(g.player_label(BLACK), "Player 2");
+        assert_eq!(g.side(), WHITE);
+        assert!(g.human_to_move());
+        g.play(pos(12, 12)).unwrap();
+        assert!(g.undo());
+        assert!(!g.can_undo(), "not back into the opening");
+    }
+
+    #[test]
+    fn pro_opening_is_enforced_with_reasons() {
+        let (mut g, _) = game_with(Mode::Hotseat, Opening::Pro);
+        assert_eq!(g.play(pos(3, 3)), Err(MoveError::ProCentre));
+        g.play(center()).unwrap();
+        g.play(pos(10, 10)).unwrap();
+        assert_eq!(g.play(pos(11, 11)), Err(MoveError::ProDistance(3)));
+        assert!(g.notice(Instant::now()).unwrap().text.contains("at least 3"));
+        g.play(pos(12, 9)).unwrap();
+        let (mut g, _) = game_with(Mode::Hotseat, Opening::LongPro);
+        g.play(center()).unwrap();
+        g.play(pos(10, 10)).unwrap();
+        assert_eq!(g.play(pos(12, 9)), Err(MoveError::ProDistance(4)));
+        g.play(pos(13, 9)).unwrap();
     }
 
     #[test]

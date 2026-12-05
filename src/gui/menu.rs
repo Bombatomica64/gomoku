@@ -9,7 +9,7 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, IconName, Selectable, Sizable, StyledExt};
 use gpui_kit::{div, Context, InteractiveElement, IntoElement, ParentElement, Styled, Window};
 
-use super::game::{Mode, TIME_CHOICES};
+use super::game::{Mode, Opening, TIME_CHOICES};
 use super::{GomokuApp, StartGame};
 
 pub const CONTEXT: &str = "GomokuMenu";
@@ -35,6 +35,7 @@ impl GomokuApp {
         let section = |title: &'static str| div().text_sm().font_semibold().child(title);
         let mode_index = Mode::ALL.iter().position(|&m| m == settings.mode);
         let rules_index = RULES.iter().position(|(_, r)| *r == settings.rules);
+        let opening_index = Opening::ALL.iter().position(|&o| o == settings.opening);
 
         let time_group = ButtonGroup::new("time-per-move")
             .outline()
@@ -112,6 +113,23 @@ impl GomokuApp {
             .child(
                 v_flex()
                     .gap_2()
+                    .child(section("Opening"))
+                    .child(
+                        RadioGroup::horizontal("opening")
+                            .children(Opening::ALL.iter().map(|o| o.label()))
+                            .selected_index(opening_index)
+                            .on_change(cx.listener(|this, i: &usize, _, cx| {
+                                if let Some(&opening) = Opening::ALL.get(*i) {
+                                    this.settings.opening = opening;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(div().text_sm().text_color(theme.muted_foreground).child(settings.opening.description())),
+            )
+            .child(
+                v_flex()
+                    .gap_2()
                     .child(section("Neural networks (bonus)"))
                     .child(
                         Switch::new("neural-eval")
@@ -138,17 +156,19 @@ impl GomokuApp {
                          The Min-Max search is the same either way.",
                     )),
             )
-            .child(
-                h_flex().justify_end().child(
-                    Button::new("start-game")
-                        .primary()
-                        .label("Start game")
-                        .icon(IconName::Play)
-                        .tooltip_with_action("Start game", &StartGame, Some(CONTEXT))
-                        .on_click(cx.listener(|this, _, window, cx| this.start_game(window, cx))),
-                ),
-            )
             .child(self.render_shortcuts(cx));
+
+        // The settings scroll; the Start button stays visible below them.
+        let footer = h_flex().w_full().justify_center().px_8().py_3().border_t_1().border_color(theme.border).child(
+            h_flex().w_full().max_w_128().justify_end().child(
+                Button::new("start-game")
+                    .primary()
+                    .label("Start game")
+                    .icon(IconName::Play)
+                    .tooltip_with_action("Start game", &StartGame, Some(CONTEXT))
+                    .on_click(cx.listener(|this, _, window, cx| this.start_game(window, cx))),
+            ),
+        );
 
         v_flex()
             .id("menu")
@@ -156,10 +176,17 @@ impl GomokuApp {
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &StartGame, window, cx| this.start_game(window, cx)))
             .size_full()
-            .items_center()
-            .p_8()
-            .child(form)
-            .overflow_y_scrollbar()
+            .child(
+                v_flex()
+                    .id("menu-settings")
+                    .flex_1()
+                    .min_h_0()
+                    .items_center()
+                    .p_8()
+                    .child(form)
+                    .overflow_y_scrollbar(),
+            )
+            .child(footer)
     }
 
     fn render_shortcuts(&self, cx: &Context<Self>) -> impl IntoElement {

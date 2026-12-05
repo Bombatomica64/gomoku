@@ -96,6 +96,11 @@ impl GameView {
         cx.notify();
     }
 
+    pub fn choose(&mut self, choice: super::game::Choice, cx: &mut Context<Self>) {
+        self.game.choose(choice);
+        cx.notify();
+    }
+
     pub fn suggest(&mut self, cx: &mut Context<Self>) {
         self.game.suggest();
         cx.notify();

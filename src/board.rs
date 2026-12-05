@@ -104,13 +104,34 @@ pub struct Rules {
     pub captures: bool,
     /// Moves creating two free threes are forbidden (unless they capture).
     pub no_double_three: bool,
+    /// Pro opening restriction (0 = none): Black's first stone goes on the
+    /// centre and Black's second stone at least this many intersections from
+    /// it (3 = Pro, 4 = Long Pro).
+    pub pro: u8,
 }
 
 impl Rules {
     /// The rule set required by the subject.
-    pub const SUBJECT: Rules = Rules { captures: true, no_double_three: true };
+    pub const SUBJECT: Rules = Rules { captures: true, no_double_three: true, pro: 0 };
     /// Plain freestyle gomoku (5 or more wins), for testing against other engines.
-    pub const FREESTYLE: Rules = Rules { captures: false, no_double_three: false };
+    pub const FREESTYLE: Rules = Rules { captures: false, no_double_three: false, pro: 0 };
+
+    /// The same rules with a Pro opening restriction of `radius` (0 = none).
+    pub const fn with_pro(self, radius: u8) -> Rules {
+        Rules { pro: radius, ..self }
+    }
+}
+
+/// The centre intersection.
+pub fn center() -> Pos {
+    pos(N / 2, N / 2)
+}
+
+/// Distance between two intersections in king moves (the larger of the
+/// horizontal and vertical distances).
+pub fn king_distance(a: Pos, b: Pos) -> usize {
+    let ((ax, ay), (bx, by)) = (xy(a), xy(b));
+    ax.abs_diff(bx).max(ay.abs_diff(by))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -491,7 +512,20 @@ impl Board {
 
     #[inline]
     pub fn is_legal(&self, s: Pos, player: u8) -> bool {
-        self.cells[s as usize] == EMPTY && !self.is_double_three(s, player)
+        self.cells[s as usize] == EMPTY && self.opening_allows(s) && !self.is_double_three(s, player)
+    }
+
+    /// The Pro opening restriction on this move (always true without it).
+    #[inline]
+    pub fn opening_allows(&self, s: Pos) -> bool {
+        if self.rules.pro == 0 {
+            return true;
+        }
+        match self.ply() {
+            0 => s == center(),
+            2 => king_distance(s, center()) >= self.rules.pro as usize,
+            _ => true,
+        }
     }
 
     fn run_len(&self, s: usize, d: isize, code: u8) -> usize {
