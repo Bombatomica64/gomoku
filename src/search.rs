@@ -37,8 +37,11 @@ pub struct Params {
     pub qfours: usize,
     /// Max quiescence depth.
     pub qdepth: usize,
-    /// Do not start a new iteration after this percentage of the time budget.
+    /// Do not start a new iteration after this percentage of the time budget
+    /// (once `min_depth` is reached).
     pub id_cut: u64,
+    /// Depth the search always tries to complete (time permitting).
+    pub min_depth: i32,
 }
 
 impl Default for Params {
@@ -49,7 +52,7 @@ impl Default for Params {
             cap_threat: [60, 90, 140, 250, 900, 0],
             tempo_f4: 6000,
             tempo: 40,
-            width: [40, 22, 16, 12, 10, 9, 8, 8, 7, 7],
+            width: [30, 16, 12, 10, 8, 8, 7, 6, 6, 6],
             time_ms: 450,
             max_depth: 40,
             tt_bits: 22,
@@ -58,6 +61,7 @@ impl Default for Params {
             qfours: 0,
             qdepth: 6,
             id_cut: 42,
+            min_depth: 10,
         }
     }
 }
@@ -97,6 +101,7 @@ impl Params {
                 ("qfours", None) => self.qfours = v.max(0) as usize,
                 ("qdepth", None) => self.qdepth = v.max(0) as usize,
                 ("id_cut", None) => self.id_cut = v.clamp(1, 100) as u64,
+                ("min_depth", None) => self.min_depth = v as i32,
                 _ => return Err(format!("unknown parameter {k}")),
             }
         }
@@ -880,7 +885,7 @@ impl Searcher {
             res.best = moves.first().map(|m| m.0).unwrap_or(NO_POS);
             if moves.len() <= 1 {
                 // forced: search only briefly (for the info panel)
-                self.deadline = self.start + Duration::from_millis(self.params.time_ms.min(40));
+                self.deadline = self.start + Duration::from_millis(self.params.time_ms.min(100));
             }
         }
 
@@ -997,11 +1002,13 @@ impl Searcher {
             let mut rs = self.root_scores.clone();
             rs.sort_by(|a, b| b.1.cmp(&a.1));
             res.root_moves = rs;
-            if score.abs() > MATE_BOUND && depth >= 2 {
+            // A proven result needs no deeper search, but keep going to the
+            // minimum depth so the reported depth stays meaningful.
+            if score.abs() > MATE_BOUND && depth >= self.params.min_depth {
                 break;
             }
             let el = self.start.elapsed().as_millis() as u64;
-            if el * 100 > self.params.time_ms * self.params.id_cut {
+            if depth >= self.params.min_depth && el * 100 > self.params.time_ms * self.params.id_cut {
                 break;
             }
         }
@@ -1018,5 +1025,73 @@ pub fn score_str(s: i32) -> String {
         format!("LOSS in {}", MATE + s)
     } else {
         format!("{:+}", s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup(moves: &[(usize, usize)]) -> Board {
+        let mut b = Board::new(Rules::SUBJECT);
+        for &(x, y) in moves {
+            assert!(b.is_legal(pos(x, y), b.side));
+            assert_eq!(b.make(pos(x, y)), Status::Ongoing);
+        }
+        b
+    }
+
+    fn best(b: &Board) -> SearchResult {
+        let mut p = Params::default();
+        p.time_ms = 200;
+        p.tt_bits = 16;
+        Searcher::new(b.clone(), p).search(|_| {})
+    }
+
+    #[test]
+    fn completes_five() {
+        // black: four on row 5 (open at x=7), white elsewhere; black to move
+        let b = setup(&[(3, 5), (3, 12), (4, 5), (5, 12), (5, 5), (7, 12), (6, 5), (9, 14)]);
+        let r = best(&b);
+        assert!(r.best == pos(7, 5) || r.best == pos(2, 5));
+        assert!(r.score > MATE_BOUND);
+    }
+
+    #[test]
+    fn blocks_four() {
+        // white has a four with one completion point; black must block it
+        let b = setup(&[(9, 9), (3, 3), (10, 12), (4, 3), (15, 15), (5, 3), (12, 9), (6, 3)]);
+        let r = best(&b);
+        assert!(r.best == pos(7, 3) || r.best == pos(2, 3), "got {}", pos_name(r.best));
+    }
+
+    #[test]
+    fn takes_fifth_capture() {
+        let mut b = setup(&[(9, 9), (10, 9), (3, 3), (11, 9)]);
+        b.captures[BLACK as usize] = 4;
+        // black at (9,9), white pair (10,9),(11,9): black captures at (12,9) and wins
+        let r = best(&b);
+        assert_eq!(r.best, pos(12, 9));
+        assert!(r.score > MATE_BOUND);
+    }
+
+    #[test]
+    fn breaks_pending_five() {
+        // black five that white can break by capturing (6,5),(6,6) at (6,4)
+        let mut b = setup(&[(2, 5), (6, 7), (3, 5), (0, 18), (4, 5), (1, 18), (5, 5), (2, 18), (6, 6), (4, 18)]);
+        assert_eq!(b.make(pos(6, 5)), Status::Ongoing);
+        assert_eq!(b.pending, BLACK + 1);
+        let r = best(&b);
+        assert_eq!(r.best, pos(6, 4));
+    }
+
+    #[test]
+    fn never_plays_forbidden_double_three() {
+        let b = setup(&[(9, 9), (3, 15), (10, 9), (15, 15), (8, 7), (15, 3), (8, 8), (3, 3)]);
+        // (8,9) would be a double three for black
+        assert!(b.is_double_three(pos(8, 9), BLACK));
+        let r = best(&b);
+        assert_ne!(r.best, pos(8, 9));
+        assert!(b.is_legal(r.best, BLACK));
     }
 }

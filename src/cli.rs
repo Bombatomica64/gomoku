@@ -364,8 +364,9 @@ pub fn arena(a_spec: &str, b_spec: &str, pairs: usize, time_ms: u64, jobs: usize
     let avg_t = g.4.iter().sum::<u64>() as f64 / g.4.len().max(1) as f64;
     let max_t = g.4.iter().max().copied().unwrap_or(0);
     let avg_d = g.5.iter().sum::<i32>() as f64 / g.5.len().max(1) as f64;
+    let ge10 = g.5.iter().filter(|&&d| d >= 10).count() as f64 / g.5.len().max(1) as f64 * 100.0;
     println!(
-        "\nRESULT A {} - B {} - D {}  score {:.1}%  elo {:+.0} ±{:.0}  | A avg time {:.0}ms max {}ms avg depth {:.1}",
-        g.1, g.2, g.3, score * 100.0, elo, elo_err, avg_t, max_t, avg_d
+        "\nRESULT A {} - B {} - D {}  score {:.1}%  elo {:+.0} ±{:.0}  | A avg time {:.0}ms max {}ms avg depth {:.1} depth>=10 {:.0}%",
+        g.1, g.2, g.3, score * 100.0, elo, elo_err, avg_t, max_t, avg_d, ge10
     );
 }
