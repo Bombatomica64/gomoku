@@ -51,6 +51,9 @@ pub struct Params {
     /// Root move-ordering bonus per unit of transformer policy probability
     /// (`tf.rs`, when a network is loaded); 0 = off.
     pub tf: i32,
+    /// Take the transformer from `GOMOKU_TF_ALT` instead (arena comparisons
+    /// of two networks).
+    pub tf_alt: bool,
 }
 
 impl Default for Params {
@@ -75,6 +78,7 @@ impl Default for Params {
             hard_ms: 1000,
             nn: false,
             tf: 0,
+            tf_alt: false,
         }
     }
 }
@@ -118,6 +122,7 @@ impl Params {
                 ("hard", None) => self.hard_ms = v.max(0) as u64,
                 ("nn", None) => self.nn = v != 0,
                 ("tf", None) => self.tf = v.max(0) as i32,
+                ("tfalt", None) => self.tf_alt = v != 0,
                 _ => return Err(format!("unknown parameter {k}")),
             }
         }
@@ -934,7 +939,8 @@ impl Searcher {
         // forced defence against a four).
         self.prior = None;
         if self.params.tf > 0 && self.needs_root_prior() {
-            if let Some(net) = crate::tf::net() {
+            let net = if self.params.tf_alt { crate::tf::alt_net() } else { crate::tf::net() };
+            if let Some(net) = net {
                 self.prior = Some(Arc::new(net.root_prior(&self.board, self.params.threads.max(1))));
             }
         }

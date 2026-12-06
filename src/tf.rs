@@ -85,6 +85,22 @@ pub fn net() -> Option<&'static Tf> {
     .as_ref()
 }
 
+static ALT: OnceLock<Option<Tf>> = OnceLock::new();
+
+/// A second network from `GOMOKU_TF_ALT`, for arena matches between two
+/// networks (`tfalt=1`).
+pub fn alt_net() -> Option<&'static Tf> {
+    ALT.get_or_init(|| {
+        let path = std::env::var("GOMOKU_TF_ALT").map_err(|_| eprintln!("tfalt=1 needs GOMOKU_TF_ALT")).ok()?;
+        std::fs::read(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|b| Tf::parse(&b))
+            .map_err(|e| eprintln!("GOMOKU_TF_ALT={path}: {e}"))
+            .ok()
+    })
+    .as_ref()
+}
+
 struct Reader<'a> {
     b: &'a [u8],
     at: usize,
