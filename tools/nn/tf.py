@@ -182,13 +182,17 @@ class Data:
             r = recs[mask]
             t = lambda a: torch.from_numpy(np.ascontiguousarray(a)).to(device)
             score, res = t(r["score"]), t(r["res"])
+            qflag = t(r["quiet"])
             return dict(
                 cells=t(r["cells"]),
                 caps=t(r["caps"]),
                 vt=value_target(score, res, scale, lam),  # fp32 soft targets
-                # No policy target in proven-lost positions: the engine's move
-                # there is just whichever delay it found first.
-                keep=score >= -MATE_BOUND,
+                res=res.float() / 2.0,
+                # No policy target in proven-lost positions (the engine's move
+                # there is just whichever delay it found first) or moves flagged
+                # as blunders (bit 1 of quiet byte).
+                keep=(score >= -MATE_BOUND) & ((qflag & 2) == 0),
+                quiet=(qflag & 1) != 0,
                 move=t(r["move"].astype(np.int16)),
             )
 
@@ -203,9 +207,9 @@ class Data:
         return len(split["move"])
 
     def batches(self, split, bs, shuffle, seed=0, rank=0, world=1):
-        """Batches of (cells, caps, value target, keep, move). Training batches
-        get a random board symmetry per sample, all on the device; with
-        several ranks, each takes its share of the same shuffled order."""
+        """Batches of (cells, caps, value target, res, keep, quiet, move).
+        Training batches get a random board symmetry per sample, all on the
+        device; with several ranks, each takes its share of the same shuffled order."""
         n = self.size(split)
         dev = split["move"].device
         if shuffle:
@@ -221,31 +225,84 @@ class Data:
                 k = torch.randint(0, 8, (len(idx),), device=dev)
                 cells = torch.gather(cells, 1, self.syms[k])
                 move = self.inv[k, move]
-            yield cells.int(), split["caps"][idx], split["vt"][idx], split["keep"][idx], move
+            yield (
+                cells.int(),
+                split["caps"][idx],
+                split["vt"][idx],
+                split["res"][idx],
+                split["keep"][idx],
+                split["quiet"][idx],
+                move,
+            )
 
 
-def losses(model, batch):
-    cells, caps, vt, keep, move = batch
+def policy_loss_legal(pol, cells, move, keep, smooth=0.0):
+    """Cross-entropy on kept positions, with optional label smoothing over empty
+    (legal) cells only so no target mass is placed on occupied cells."""
+    logp = F.log_softmax(pol, dim=1)
+    nll = -logp.gather(1, move.unsqueeze(1)).squeeze(1)
+    if smooth > 0.0:
+        empty = (cells == 0).float()
+        n_empty = empty.sum(dim=1).clamp(min=1.0)
+        uni = -(logp * empty).sum(dim=1) / n_empty
+        nll = (1.0 - smooth) * nll + smooth * uni
+    kf = keep.float()
+    nk = kf.sum().clamp(min=1.0)
+    return (nll * kf).sum() / nk
+
+
+def losses(model, batch, smooth=0.0):
+    cells, caps, vt, res, keep, quiet, move = batch
     with torch.autocast("cuda", dtype=torch.float16, enabled=cells.is_cuda):
         pol, val = model(cells, caps_onehot(caps))
-    kf = keep.float()
-    nk = kf.sum().clamp(min=1)
-    lp = (F.cross_entropy(pol, move, reduction="none") * kf).sum() / nk
+    lp = policy_loss_legal(pol, cells, move, keep, smooth=smooth)
     lv = F.binary_cross_entropy_with_logits(val, vt)
     with torch.no_grad():
+        kf = keep.float()
+        nk = kf.sum().clamp(min=1.0)
         acc = ((pol.argmax(dim=1) == move).float() * kf).sum() / nk
     return lp, lv, acc
 
 
 @torch.inference_mode()
 def evaluate(model, data, bs):
+    """Return (policy CE, value BCE vs blend, value BCE vs outcome, top-1, quiet top-1)."""
     model.eval()
-    tot = torch.zeros(3, device=data.test["move"].device)
-    for batch in data.batches(data.test, bs, False):
-        lp, lv, acc = losses(model, batch)
-        tot += torch.stack([lp, lv, acc]) * len(batch[0])
+    dev = data.test["move"].device
+    p_sum = torch.zeros((), device=dev)
+    k_cnt = torch.zeros((), device=dev)
+    acc_sum = torch.zeros((), device=dev)
+    q_acc_sum = torch.zeros((), device=dev)
+    q_cnt = torch.zeros((), device=dev)
+    vb_sum = torch.zeros((), device=dev)
+    vr_sum = torch.zeros((), device=dev)
+    n_tot = 0
+    for cells, caps, vt, res, keep, quiet, move in data.batches(data.test, bs, False):
+        with torch.autocast("cuda", dtype=torch.float16, enabled=cells.is_cuda):
+            pol, val = model(cells, caps_onehot(caps))
+        kf = keep.float()
+        qf = (keep & quiet).float()
+        ce = F.cross_entropy(pol, move, reduction="none")
+        hit = (pol.argmax(dim=1) == move).float()
+        p_sum += (ce * kf).sum()
+        acc_sum += (hit * kf).sum()
+        k_cnt += kf.sum()
+        q_acc_sum += (hit * qf).sum()
+        q_cnt += qf.sum()
+        vb_sum += F.binary_cross_entropy_with_logits(val, vt, reduction="sum")
+        vr_sum += F.binary_cross_entropy_with_logits(val, res, reduction="sum")
+        n_tot += len(cells)
     model.train()
-    return (tot / max(Data.size(data.test), 1)).tolist()
+    n_tot = max(n_tot, 1)
+    k_c = k_cnt.clamp(min=1.0).item()
+    q_c = q_cnt.clamp(min=1.0).item()
+    return (
+        p_sum.item() / k_c,
+        vb_sum.item() / n_tot,
+        vr_sum.item() / n_tot,
+        acc_sum.item() / k_c,
+        q_acc_sum.item() / q_c,
+    )
 
 
 def export(args):
@@ -312,7 +369,12 @@ def train_worker(rank, world, args):
     cuda = device.startswith("cuda")
     torch.manual_seed(args.seed)  # same initial weights on every rank
     data = Data(args.data, device, args.scale, args.lam)
-    raw = Net(args.layers, args.d, args.heads, args.ffn).to(device)
+    if args.init:
+        c = torch.load(args.init, map_location="cpu")
+        raw = Net(**c["cfg"]).to(device)
+        raw.load_state_dict(c["state"])
+    else:
+        raw = Net(args.layers, args.d, args.heads, args.ffn).to(device)
     model = raw
     if world > 1:
         from torch.nn.parallel import DistributedDataParallel as DDP
@@ -325,7 +387,9 @@ def train_worker(rank, world, args):
         params = sum(p.numel() for p in raw.parameters())
         print(
             f"{data.n} positions ({Data.size(data.train)} train), {params / 1e6:.2f}M parameters, "
-            f"{world} x {torch.cuda.get_device_name(rank) if cuda else 'cpu'}, batch {args.batch} per GPU",
+            f"{world} x {torch.cuda.get_device_name(rank) if cuda else 'cpu'}, batch {args.batch} per GPU, "
+            f"scale {args.scale}, lam {args.lam}, smooth {args.smooth}, ema {args.ema}"
+            + (f", init {args.init}" if args.init else ""),
             flush=True,
         )
     decay = [p for p in raw.parameters() if p.dim() >= 2]
@@ -333,9 +397,23 @@ def train_worker(rank, world, args):
     opt = torch.optim.AdamW(
         [{"params": decay, "weight_decay": 0.05}, {"params": other, "weight_decay": 0.0}], lr=args.lr, fused=cuda
     )
-    per_epoch = Data.size(data.train) // (world * args.batch)
-    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=args.lr, total_steps=args.epochs * per_epoch, pct_start=0.03)
+    per_epoch = max(Data.size(data.train) // (world * args.batch), 1)
+    total_steps = max(args.epochs * per_epoch, 1)
+    warmup = max(int(0.03 * total_steps), 1)
+
+    def lr_lambda(step):
+        if step < warmup:
+            return (step + 1) / warmup
+        prog = min((step - warmup) / max(total_steps - warmup, 1), 1.0)
+        return args.min_lr_frac + 0.5 * (1.0 - args.min_lr_frac) * (1.0 + math.cos(math.pi * prog))
+
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda)
     scaler = torch.amp.GradScaler("cuda", enabled=cuda)
+    ema = {k: v.detach().clone() for k, v in raw.state_dict().items()} if (main and args.ema > 0.0) else None
+    if ema is not None:  # float tensors are averaged in one fused call per step
+        live = raw.state_dict()
+        ema_f = [ema[k] for k, v in live.items() if v.is_floating_point()]
+        live_f = [v for v in live.values() if v.is_floating_point()]
     best = None
     start = time.time()
     for ep in range(args.epochs):
@@ -346,32 +424,50 @@ def train_worker(rank, world, args):
         t0 = time.time()
         run = torch.zeros(3, device=device)  # summed on the device: no sync per step
         for i, batch in enumerate(data.batches(data.train, args.batch, True, seed=args.seed * 1000 + ep, rank=rank, world=world)):
-            lp, lv, acc = losses(model, batch)
+            lp, lv, acc = losses(model, batch, smooth=args.smooth)
             opt.zero_grad(set_to_none=True)
             scaler.scale(lp + args.vw * lv).backward()
             scaler.unscale_(opt)
             nn.utils.clip_grad_norm_(raw.parameters(), 1.0)
+            old_scale = scaler.get_scale() if cuda else 1.0
             scaler.step(opt)  # fused AdamW skips overflowed steps on the GPU
             scaler.update()
-            sched.step()
+            if not cuda or scaler.get_scale() >= old_scale:
+                sched.step()
+                if ema is not None:
+                    with torch.no_grad():
+                        torch._foreach_lerp_(ema_f, live_f, 1.0 - args.ema)
             run += torch.stack([lp.detach(), lv.detach(), acc.detach()])
             if main and i % 500 == 0:
                 sp, sv, sa = (run / (i + 1)).tolist()
                 print(f"  step {i}/{per_epoch}: policy {sp:.3f} value {sv:.4f} acc {sa:.3f} ({time.time() - t0:.0f}s)", flush=True)
         if main:
             sp, sv, sa = (run / max(per_epoch, 1)).tolist()
-            p, v, a = evaluate(raw, data, 2 * args.batch)
+            p, vb, vr, a, qa = evaluate(raw, data, 2 * args.batch)
+            save_state = raw.state_dict()
+            best_p, best_vb, best_vr, best_a, best_qa = p, vb, vr, a, qa
+            tag = "raw"
+            if ema is not None:
+                bak = {k: v.detach().clone() for k, v in raw.state_dict().items()}
+                raw.load_state_dict(ema)
+                ep_p, ep_vb, ep_vr, ep_a, ep_qa = evaluate(raw, data, 2 * args.batch)
+                raw.load_state_dict(bak)
+                if ep_p + args.vw * ep_vb < p + args.vw * vb:
+                    save_state = {k: v.clone() for k, v in ema.items()}
+                    best_p, best_vb, best_vr, best_a, best_qa = ep_p, ep_vb, ep_vr, ep_a, ep_qa
+                    tag = "ema"
             print(
                 f"epoch {ep + 1}: train policy {sp:.3f} value {sv:.4f} | "
-                f"validation policy {p:.3f} value {v:.4f} top-1 {a:.3f} "
-                f"({time.time() - t0:.0f}s, {per_epoch * world * args.batch / (time.time() - t0):.0f} pos/s, "
-                f"loss scale {scaler.get_scale():.0f})",
+                f"val({tag}) policy {best_p:.3f} v_bld {best_vb:.4f} v_res {best_vr:.4f} "
+                f"top1 {best_a:.3f} quiet_top1 {best_qa:.3f} "
+                f"({time.time() - t0:.0f}s, {per_epoch * world * args.batch / max(time.time() - t0, 1e-3):.0f} pos/s, "
+                f"lr {opt.param_groups[0]['lr']:.2e}, loss scale {scaler.get_scale():.0f})",
                 flush=True,
             )
-            score = p + args.vw * v
+            score = best_p + args.vw * best_vb
             if best is None or score < best:
                 best = score
-                torch.save({"cfg": raw.cfg, "state": raw.state_dict(), "scale": args.scale}, args.out)
+                torch.save({"cfg": raw.cfg, "state": save_state, "scale": args.scale}, args.out)
         if world > 1:
             torch.distributed.barrier()
     if main:
@@ -387,6 +483,7 @@ if __name__ == "__main__":
     ap.add_argument("--samples", help="export: also write reference outputs for these samples")
     ap.add_argument("--n", type=int, default=32)
     ap.add_argument("--out", default="tf.pt")
+    ap.add_argument("--init", help="warm-start weights from an existing checkpoint")
     ap.add_argument("--layers", type=int, default=6)
     ap.add_argument("--d", type=int, default=192)
     ap.add_argument("--heads", type=int, default=6)
@@ -394,9 +491,12 @@ if __name__ == "__main__":
     ap.add_argument("--epochs", type=int, default=4)
     ap.add_argument("--batch", type=int, default=256, help="per GPU")
     ap.add_argument("--lr", type=float, default=1e-3)
+    ap.add_argument("--min-lr-frac", type=float, default=0.05, help="cosine floor as a fraction of --lr")
     ap.add_argument("--vw", type=float, default=1.0, help="value loss weight")
-    ap.add_argument("--scale", type=float, default=1850.0, help="eval units per logit (Texel K of the engine that made the data)")
-    ap.add_argument("--lam", type=float, default=0.75)
+    ap.add_argument("--smooth", type=float, default=0.02, help="policy label smoothing over legal empty cells")
+    ap.add_argument("--ema", type=float, default=0.999, help="EMA weight decay (0 disables)")
+    ap.add_argument("--scale", type=float, default=2200.0, help="eval units per logit (calibrated on search scores)")
+    ap.add_argument("--lam", type=float, default=0.5, help="weight on search score vs game outcome in value target")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--hours", type=float, default=1e9, help="time budget: no epoch is started that would end past it")
     ap.add_argument("--no-compile", dest="compile", action="store_false", help="skip torch.compile")

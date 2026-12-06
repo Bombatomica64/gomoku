@@ -304,7 +304,7 @@ pub const TF_RECORD: usize = NN_RECORD + 3;
 /// With `policy` (transformer training), every searched position is exported,
 /// not only quiet ones, and each record ends with the move played and a quiet
 /// flag (`TF_RECORD` bytes).
-pub fn dump_nn(paths: &[String], out: &str, policy: bool) {
+pub fn dump_nn(paths: &[String], out: &str, policy: bool, filter_blunders: bool) {
     let mut w = match std::fs::File::create(out) {
         Ok(f) => std::io::BufWriter::new(f),
         Err(e) => {
@@ -317,7 +317,7 @@ pub fn dump_nn(paths: &[String], out: &str, policy: bool) {
     let net = std::env::var_os("GOMOKU_NN").and_then(|_| crate::nn::net());
     let mut evals = net.and_then(|_| std::fs::File::create(format!("{out}.eval")).ok()).map(std::io::BufWriter::new);
     let mut s = Searcher::new(Board::new(Rules::SUBJECT), Params { tt_bits: 1, nn: net.is_some(), ..Params::default() });
-    let (mut games, mut n) = (0u32, 0usize);
+    let (mut games, mut n, mut blunders) = (0u32, 0usize, 0usize);
     for path in paths {
         let Ok(f) = std::fs::File::open(path) else {
             eprintln!("cannot open {path}");
@@ -337,13 +337,13 @@ pub fn dump_nn(paths: &[String], out: &str, policy: bool) {
             let opening: Vec<Pos> = moves.iter().take_while(|m| m.1.is_none()).map(|m| m.0).collect();
             let key = opening_key(&opening);
             let mut b = Board::new(Rules::SUBJECT);
-            for &(m, score) in &moves {
+            for (mi, &(m, score)) in moves.iter().enumerate() {
                 if let (Some(score), true) = (score, b.ply() >= 4) {
                     s.set_board(&b);
                     let quiet = is_quiet(&s);
                     if quiet || policy {
                         let me = stone(b.side);
-                        let mut rec = Vec::with_capacity(NN_RECORD);
+                        let mut rec = Vec::with_capacity(TF_RECORD);
                         for p in all_positions() {
                             let v = b.at(p);
                             rec.push(if v == EMPTY { 0 } else if v == me { 1 } else { 2 });
@@ -358,7 +358,19 @@ pub fn dump_nn(paths: &[String], out: &str, policy: bool) {
                         if policy {
                             let (x, y) = (m as usize % W - PAD, m as usize / W - PAD);
                             rec.extend_from_slice(&((y * N + x) as u16).to_le_bytes());
-                            rec.push(quiet as u8);
+                            let blunder = if filter_blunders && score.abs() <= MATE_BOUND {
+                                if let Some(&(_, Some(next_sc))) = moves.get(mi + 1) {
+                                    next_sc > MATE_BOUND || -(score as i64 + next_sc as i64) < -2500
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            if blunder {
+                                blunders += 1;
+                            }
+                            rec.push((quiet as u8) | ((blunder as u8) << 1));
                         }
                         let _ = w.write_all(&rec);
                         if let (Some(ev), Some(net), Some(pool)) = (evals.as_mut(), net, s.board.nn_pool(b.side as usize)) {
@@ -378,7 +390,11 @@ pub fn dump_nn(paths: &[String], out: &str, policy: bool) {
     if let Some(mut ev) = evals {
         let _ = ev.flush();
     }
-    eprintln!("{games} games, {n} positions -> {out}");
+    if filter_blunders {
+        eprintln!("{games} games, {n} positions ({blunders} blunder moves masked) -> {out}");
+    } else {
+        eprintln!("{games} games, {n} positions -> {out}");
+    }
 }
 
 /// A position ready for regression.

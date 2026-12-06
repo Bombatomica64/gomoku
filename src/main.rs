@@ -60,7 +60,8 @@ fn main() {
         let data: Vec<String> =
             arg_val(&args, "--data", "games.txt".to_string()).split(',').map(str::to_string).collect();
         let policy = args.iter().any(|a| a == "--policy");
-        gomoku::tune::dump_nn(&data, &arg_val(&args, "--out", "samples.bin".to_string()), policy);
+        let filter_blunders = args.iter().any(|a| a == "--filter-blunders");
+        gomoku::tune::dump_nn(&data, &arg_val(&args, "--out", "samples.bin".to_string()), policy, filter_blunders);
     } else if args.iter().any(|a| a == "--tune") {
         let data: Vec<String> =
             arg_val(&args, "--data", "games.txt".to_string()).split(',').map(str::to_string).collect();
