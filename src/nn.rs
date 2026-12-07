@@ -17,7 +17,9 @@
 //!    w[n - c] * g[n] + b)`, a depthwise 3x3 convolution (per lane, cells off
 //!    the board count as 0). It lets a cell see the shapes next to it (two
 //!    threats sharing a stone, a capture that breaks a line). Without the mix,
-//!    `m[c] = g[c]`.
+//!    `m[c] = g[c]`. In fixed point each product is rounded to `1 / Q` and the
+//!    sum stays in i16 (`mix_product`), so 16 lanes go through one AVX2
+//!    multiply.
 //! 4. The cell vectors `m[c]` are summed over the board (divided by 32),
 //!    concatenated with the captured-pair counts, and go through a small MLP
 //!    to a single logit.
@@ -36,7 +38,7 @@
 //! of the cells whose `g` changed are recomputed too.
 //!
 //! Weights are integers for the table and the mix (`Q` = 1.0 for values,
-//! `1 << MIX_SHIFT` = 1.0 for mix weights) and floats for the MLP and the
+//! `MIX_ONE` = 1.0 for mix weights) and floats for the MLP and the
 //! policy head. Lanes are `i16`, laid out for SIMD (AVX2 when the CPU has it;
 //! the crate itself targets baseline x86-64). The network shipped in
 //! `nets/small-nn.bin` is built into the executable; the `GOMOKU_NN`
@@ -51,7 +53,7 @@
 //!   `k*(d+10)+j`), f32[H] b1, f32[H] w2, f32 b2.
 //! - GMN3: b"GMN3", u32 d, u32 H, f32 scale, u32 flags (bit 0 mix, bit 1
 //!   policy), i16[ROWS*d] table, i16[d] cell bias; with the mix i16[9*d] mix
-//!   weights (neighbour `(dy, dx)` at `((dy+1)*3 + dx+1)*d`, 1.0 = 1024) and
+//!   weights (neighbour `(dy, dx)` at `((dy+1)*3 + dx+1)*d`, 1.0 = 512) and
 //!   i16[d] mix bias (1.0 = Q); f32 w1, b1, w2, b2 as in GMN2; with the policy
 //!   f32[d] wp and f32 bp.
 
@@ -63,8 +65,8 @@ use std::sync::OnceLock;
 pub const D: usize = 64;
 /// Fixed-point scale of the table and of all cell vectors: 1.0 == Q.
 pub const Q: i32 = 256;
-/// Fixed-point scale of the mix weights: 1.0 == 1 << MIX_SHIFT.
-const MIX_SHIFT: u32 = 10;
+/// Fixed-point scale of the mix weights: 1.0 == MIX_ONE.
+const MIX_ONE: i32 = 512;
 /// Possible views of one side of a line (see `side_view`).
 const SIDE: usize = 46;
 /// Rows per view table: cell content (3) x left view x right view.
@@ -112,7 +114,7 @@ pub struct Net {
 
 /// The depthwise 3x3 spatial mix.
 struct Mix {
-    /// Weights per neighbour (`MIX_OFFSETS` order) and lane, 1.0 == 1 << MIX_SHIFT.
+    /// Weights per neighbour (`MIX_OFFSETS` order) and lane, 1.0 == MIX_ONE.
     w: [Lanes; 9],
     /// Bias per lane, 1.0 == Q.
     b: Lanes,
@@ -268,7 +270,7 @@ impl Net {
         let mix = mix.then(|| {
             // Around the identity: the cell itself near 1.0, its neighbours near 0.
             let w = std::array::from_fn(|o| {
-                std::array::from_fn(|_| (r.int(400) + if o == 4 { 1 << MIX_SHIFT } else { 0 }) as i16)
+                std::array::from_fn(|_| (r.int(200) + if o == 4 { MIX_ONE as i64 } else { 0 }) as i16)
             });
             Box::new(Mix { w, b: std::array::from_fn(|_| r.int(32) as i16) })
         });
@@ -322,7 +324,11 @@ impl Net {
             for wo in w.iter_mut() {
                 *wo = r.lanes(d)?;
             }
-            Some(Box::new(Mix { w, b: r.lanes(d)? }))
+            let mix = Mix { w, b: r.lanes(d)? };
+            if !mix.fits_i16() {
+                return Err("mix weights too large for i16 sums".into());
+            }
+            Some(Box::new(mix))
         } else {
             None
         };
@@ -501,22 +507,62 @@ impl Net {
     }
 }
 
+/// `g * w` in `Q` units, rounded half up, for `g` in `[0, Q]` (`Q` units) and
+/// `w` with 1.0 == MIX_ONE: `(g * 64 * w + 2^14) >> 15`, which is x86's
+/// `pmulhrsw` (one instruction per 16 lanes in `Mix::apply_avx2`).
+#[inline(always)]
+fn mix_product(g: i16, w: i16) -> i16 {
+    const _: () = assert!(Q * 64 * MIX_ONE == 1 << 23);
+    (((g as i32 * 64) * w as i32 + (1 << 14)) >> 15) as i16
+}
+
 impl Mix {
-    /// Mixed vector of cell `c` from the pre-activations `f` of its 3x3
-    /// neighbourhood (cells off the board keep `f = 0`, so they add nothing):
-    /// `clip(round(sum of w * g / 2^MIX_SHIFT) + b)`, rounding half up.
+    /// Whether no partial sum of `apply` can leave i16: each product is at
+    /// most `|w| / 2 + 1` in absolute value (`g <= Q`).
+    fn fits_i16(&self) -> bool {
+        (0..D).all(|i| {
+            let sum: i32 = self.w.iter().map(|w| (w[i] as i32).abs() / 2 + 1).sum();
+            sum + (self.b[i] as i32).abs() <= i16::MAX as i32
+        })
+    }
+
+    /// Mixed vector of cell `c` from the clipped vectors `g` of its 3x3
+    /// neighbourhood (cells off the board keep `g = 0`, so they add nothing).
     #[inline(always)]
-    fn apply(&self, f: &[Lanes], c: usize) -> Lanes {
-        let mut s = [0i32; D];
+    fn apply(&self, g: &[Lanes], c: usize) -> Lanes {
+        let mut s = [0i16; D];
         for (w, &off) in self.w.iter().zip(&MIX_OFFSETS) {
-            let n = &f[(c as isize + off) as usize];
+            let n = &g[(c as isize + off) as usize];
             for i in 0..D {
-                s[i] += w[i] as i32 * crelu(n[i]) as i32;
+                // No overflow: checked by `fits_i16` when loading.
+                s[i] = s[i].wrapping_add(mix_product(n[i], w[i]));
             }
         }
-        std::array::from_fn(|i| {
-            (((s[i] + (1 << (MIX_SHIFT - 1))) >> MIX_SHIFT) + self.b[i] as i32).clamp(0, Q) as i16
-        })
+        std::array::from_fn(|i| (s[i] as i32 + self.b[i] as i32).clamp(0, Q) as i16)
+    }
+
+    /// `apply` with AVX2 intrinsics (LLVM does not find `pmulhrsw` itself).
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn apply_avx2(&self, g: &[Lanes], c: usize) -> Lanes {
+        use std::arch::x86_64::*;
+        let load = |v: &Lanes, k: usize| _mm256_loadu_si256(v.as_ptr().add(16 * k) as *const __m256i);
+        let mut s = [_mm256_setzero_si256(); D / 16];
+        for (w, &off) in self.w.iter().zip(&MIX_OFFSETS) {
+            let n = &g[(c as isize + off) as usize];
+            for (k, sk) in s.iter_mut().enumerate() {
+                let p = _mm256_mulhrs_epi16(_mm256_slli_epi16::<6>(load(n, k)), load(w, k));
+                *sk = _mm256_add_epi16(*sk, p);
+            }
+        }
+        let mut out = [0i16; D];
+        for (k, sk) in s.iter().enumerate() {
+            // s + b fits in i16 (`fits_i16`).
+            let v = _mm256_add_epi16(*sk, load(&self.b, k));
+            let v = _mm256_min_epi16(_mm256_max_epi16(v, _mm256_setzero_si256()), _mm256_set1_epi16(Q as i16));
+            _mm256_storeu_si256(out.as_mut_ptr().add(16 * k) as *mut __m256i, v);
+        }
+        out
     }
 }
 
@@ -561,16 +607,16 @@ impl CellSet {
 #[derive(Clone)]
 pub struct Acc {
     net: &'static Net,
-    /// Pre-activation vector of each cell, per perspective (0 off the board).
-    f: [Vec<Lanes>; 2],
+    /// Clipped vector `g` of each cell, per perspective (0 off the board).
+    g: [Vec<Lanes>; 2],
     /// Mixed vector of each cell, per perspective (empty without the mix).
     m: [Vec<Lanes>; 2],
-    /// Sum over board cells of the cell vectors (`m`, or the clipped `f`
-    /// without the mix), per perspective.
+    /// Sum over board cells of the cell vectors (`m`, or `g` without the
+    /// mix), per perspective.
     pool: [[i32; D]; 2],
-    /// Cells whose `f` is stale, per perspective.
+    /// Cells whose `g` is stale, per perspective.
     dirty: [CellSet; 2],
-    /// Cells whose `m` is stale, per perspective (filled while refreshing `f`).
+    /// Cells whose `m` is stale, per perspective (filled while refreshing `g`).
     mix_dirty: [CellSet; 2],
 }
 
@@ -581,7 +627,7 @@ impl Acc {
         let m_size = if net.mix.is_some() { size } else { 0 };
         Acc {
             net,
-            f: [vec![[0; D]; size], vec![[0; D]; size]],
+            g: [vec![[0; D]; size], vec![[0; D]; size]],
             m: [vec![[0; D]; m_size], vec![[0; D]; m_size]],
             pool: [[0; D]; 2],
             dirty: [CellSet::new(size), CellSet::new(size)],
@@ -608,7 +654,7 @@ impl Acc {
     /// Cell vector of `c` for perspective `p` (what the value head pools and
     /// the policy head reads), as of the last `refresh(p, ..)`.
     pub fn cell(&self, p: usize, c: usize) -> Lanes {
-        if self.net.mix.is_some() { self.m[p][c] } else { self.f[p][c].map(crelu) }
+        if self.net.mix.is_some() { self.m[p][c] } else { self.g[p][c] }
     }
 
     /// Bring perspective `p` up to date from the board's `cells` and `keys`.
@@ -618,29 +664,29 @@ impl Acc {
             // SAFETY: the CPU supports AVX2.
             return unsafe { self.refresh_avx2(p, cells, keys) };
         }
-        self.refresh_impl(p, cells, keys)
+        self.refresh_impl::<false>(p, cells, keys)
     }
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     unsafe fn refresh_avx2(&mut self, p: usize, cells: &[u8], keys: &[[u16; 4]]) {
-        self.refresh_impl(p, cells, keys)
+        self.refresh_impl::<true>(p, cells, keys)
     }
 
+    /// `AVX2`: called from an AVX2 context, the mix may use its intrinsics.
     #[inline(always)]
-    fn refresh_impl(&mut self, p: usize, cells: &[u8], keys: &[[u16; 4]]) {
+    fn refresh_impl<const AVX2: bool>(&mut self, p: usize, cells: &[u8], keys: &[[u16; 4]]) {
         let net = self.net;
         let pool = &mut self.pool[p];
-        let f = &mut self.f[p];
+        let g = &mut self.g[p];
         while let Some(c) = self.dirty[p].pop() {
-            let v = net.cell_vector(p, cells[c], &keys[c]);
-            let old = &f[c];
+            let v = net.cell_vector(p, cells[c], &keys[c]).map(crelu);
+            let old = &g[c];
             if net.mix.is_some() {
-                // The 3x3 neighbourhood reads g = crelu(f): recompute it only
-                // if g changed.
+                // The m of the 3x3 neighbourhood is stale only if g changed.
                 let mut changed = 0;
                 for i in 0..D {
-                    changed |= crelu(v[i]) ^ crelu(old[i]);
+                    changed |= v[i] ^ old[i];
                 }
                 if changed != 0 {
                     for off in MIX_OFFSETS {
@@ -652,15 +698,19 @@ impl Acc {
                 }
             } else {
                 for i in 0..D {
-                    pool[i] += (crelu(v[i]) - crelu(old[i])) as i32;
+                    pool[i] += (v[i] - old[i]) as i32;
                 }
             }
-            f[c] = v;
+            g[c] = v;
         }
         if let Some(mix) = &net.mix {
             let m = &mut self.m[p];
             while let Some(c) = self.mix_dirty[p].pop() {
-                let v = mix.apply(f, c);
+                #[cfg(target_arch = "x86_64")]
+                // SAFETY: AVX2 is set only from `refresh_avx2`.
+                let v = if AVX2 { unsafe { mix.apply_avx2(g, c) } } else { mix.apply(g, c) };
+                #[cfg(not(target_arch = "x86_64"))]
+                let v = mix.apply(g, c);
                 for i in 0..D {
                     pool[i] += (v[i] - m[c][i]) as i32;
                 }
@@ -781,6 +831,35 @@ mod tests {
             assert_eq!(gmn3_bytes(&back), bytes);
             assert!(Net::parse(&bytes[..bytes.len() - 1]).is_err());
         }
+        // A mix whose i16 sums could overflow is refused.
+        let mut net = Net::random(7, 16, true, false);
+        let mix = net.mix.as_mut().unwrap();
+        (mix.w[0][5], mix.w[1][5]) = (i16::MAX, i16::MAX);
+        assert!(Net::parse(&gmn3_bytes(&net)).is_err());
+    }
+
+    /// The AVX2 mix computes exactly the portable one, up to the largest
+    /// weights the loader accepts.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn mix_avx2_matches_portable() {
+        if !is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut r = XorShift(77);
+        for round in 0..200 {
+            // Up to ~7000 in absolute value: 9 * 7000 / 2 stays within i16.
+            let big = if round % 2 == 0 { 7000 } else { 600 };
+            let mix = Mix {
+                w: std::array::from_fn(|_| std::array::from_fn(|_| r.int(big) as i16)),
+                b: std::array::from_fn(|_| r.int(Q as i64) as i16),
+            };
+            assert!(mix.fits_i16());
+            let g: Vec<Lanes> = (0..3 * W).map(|_| std::array::from_fn(|_| r.int(Q as i64).abs() as i16)).collect();
+            let c = W + 1 + r.next() as usize % (W - 2);
+            // SAFETY: AVX2 detected above.
+            assert_eq!(unsafe { mix.apply_avx2(&g, c) }, mix.apply(&g, c));
+        }
     }
 
     /// The wide (i32) path computes the same cell vectors as the narrow one.
@@ -861,7 +940,7 @@ mod tests {
     fn identity_mix_is_no_mix() {
         let plain = leak(Net::random(5, 8, false, true));
         let mut w = [[0; D]; 9];
-        w[4] = [1 << MIX_SHIFT; D];
+        w[4] = [MIX_ONE as i16; D];
         let mixed = leak(Net { mix: Some(Box::new(Mix { w, b: [0; D] })), ..Net::random(5, 8, false, true) });
         for mut b in random_boards(99, 8) {
             let mut c = b.clone();
