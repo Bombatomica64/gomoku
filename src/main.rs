@@ -14,7 +14,9 @@ fn arg_val<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> T {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let rules = if args.iter().any(|a| a == "--freestyle") { Rules::FREESTYLE } else { Rules::SUBJECT };
-    if args.iter().any(|a| a == "--bench") {
+    if args.iter().any(|a| a == "--evalbench") {
+        cli::evalbench(arg_val(&args, "--time", 2000), &arg_val(&args, "--p", String::new()));
+    } else if args.iter().any(|a| a == "--bench") {
         cli::bench(arg_val(&args, "--time", 450), &arg_val(&args, "--p", String::new()));
     } else if args.iter().any(|a| a == "--selfplay") {
         cli::selfplay(

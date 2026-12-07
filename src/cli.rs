@@ -2,17 +2,12 @@
 //! (used to test the engine against other engines under freestyle rules).
 
 use crate::board::*;
+use crate::pattern::EMPTY;
 use crate::search::*;
 use std::io::{BufRead, Write};
 
-pub fn bench(time_ms: u64, spec: &str) {
-    let mut params = Params::default();
-    params.time_ms = time_ms;
-    if let Err(e) = params.apply(spec) {
-        eprintln!("{e}");
-        return;
-    }
-    // A few middle-game positions reached by fixed move sequences.
+/// A few middle-game positions reached by fixed move sequences.
+fn bench_boards() -> Vec<Board> {
     let games: [&[(usize, usize)]; 4] = [
         &[(9, 9), (10, 10), (9, 10), (10, 9), (8, 11), (11, 8)],
         &[(9, 9), (9, 10), (10, 10), (8, 8), (11, 11), (12, 12), (10, 9), (10, 11), (11, 9)],
@@ -22,13 +17,30 @@ pub fn bench(time_ms: u64, spec: &str) {
             (10, 9), (11, 9), (8, 11), (8, 12),
         ],
     ];
+    games
+        .iter()
+        .map(|g| {
+            let mut b = Board::new(Rules::SUBJECT);
+            for &(x, y) in g.iter() {
+                b.make(pos(x, y));
+            }
+            b
+        })
+        .collect()
+}
+
+pub fn bench(time_ms: u64, spec: &str) {
+    let mut params = Params::default();
+    params.time_ms = time_ms;
+    if let Err(e) = params.apply(spec) {
+        eprintln!("{e}");
+        return;
+    }
+    let boards = bench_boards();
+    let n = boards.len();
     let mut total_ms = 0;
     let mut total_depth = 0;
-    for (i, g) in games.iter().enumerate() {
-        let mut b = Board::new(Rules::SUBJECT);
-        for &(x, y) in g.iter() {
-            b.make(pos(x, y));
-        }
+    for (i, b) in boards.into_iter().enumerate() {
         let mut s = Searcher::new(b, params.clone());
         let r = s.search(|it| {
             if std::env::var("BENCH_ITERS").is_ok() {
@@ -50,10 +62,70 @@ pub fn bench(time_ms: u64, spec: &str) {
             r.pv.iter().map(|&p| pos_name(p)).collect::<Vec<_>>().join(" ")
         );
     }
+    println!("avg time {} ms, avg depth {:.1}", total_ms / n as u64, total_depth as f64 / n as f64);
+}
+
+/// Static-evaluation throughput on the bench positions: every legal move
+/// next to the stones is made, evaluated and unmade, as at a search leaf
+/// (with `nn=1` that includes the incremental accumulator update). The same
+/// loop without the evaluation is timed too, and the difference gives the
+/// cost of one evaluation.
+pub fn evalbench(time_ms: u64, spec: &str) {
+    let mut params = Params { tt_bits: 1, ..Params::default() };
+    if let Err(e) = params.apply(spec) {
+        eprintln!("{e}");
+        return;
+    }
+    let mut searchers: Vec<(Searcher, Vec<Pos>)> = bench_boards()
+        .into_iter()
+        .map(|b| {
+            let moves = all_positions().filter(|&p| b.at(p) == EMPTY && b.near[p as usize] > 0).collect();
+            (Searcher::new(b, params.clone()), moves)
+        })
+        .collect();
+    // One pass over all positions and moves: (moves made, sum of the evaluations).
+    let mut pass = |eval: bool| {
+        let (mut n, mut sum) = (0u64, 0i64);
+        for (s, moves) in searchers.iter_mut() {
+            for &m in moves.iter() {
+                if !s.board.is_legal(m, s.board.side) {
+                    continue;
+                }
+                s.board.make(m);
+                if eval {
+                    sum += s.evaluate() as i64;
+                }
+                s.board.unmake();
+                n += 1;
+            }
+        }
+        (n, sum)
+    };
+    // Seconds per move, best of several alternating rounds (the machine may be busy).
+    let (mut t_plain, mut t_eval, mut sum) = (f64::MAX, f64::MAX, 0);
+    let round_ms = (time_ms / 10).max(20) as u128;
+    for _ in 0..5 {
+        for eval in [false, true] {
+            let start = std::time::Instant::now();
+            let mut n = 0u64;
+            while start.elapsed().as_millis() < round_ms {
+                let (k, s) = pass(eval);
+                n += k;
+                sum = s;
+            }
+            let t = start.elapsed().as_secs_f64() / n as f64;
+            let best = if eval { &mut t_eval } else { &mut t_plain };
+            *best = best.min(t);
+        }
+    }
+    let ns = (t_eval - t_plain) * 1e9;
     println!(
-        "avg time {} ms, avg depth {:.1}",
-        total_ms / games.len() as u64,
-        total_depth as f64 / games.len() as f64
+        "make+eval+unmake {:.0} k/s, make+unmake {:.0} k/s, evaluation {:.0} ns ({:.0} k evals/s), eval sum {}",
+        1e-3 / t_eval,
+        1e-3 / t_plain,
+        ns,
+        1e6 / ns.max(1e-9),
+        sum
     );
 }
 
