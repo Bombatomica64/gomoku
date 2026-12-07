@@ -480,6 +480,71 @@ mod tests {
         assert!(!Net::new(e, [0; D], 1, vec![0.0; D + CAPS], vec![0.0], vec![0.0], 0.0, 1.0).narrow);
     }
 
+    /// Lazy updates with the built-in network, over moves, captures and
+    /// undos, give the pools of a fresh computation. The board
+    /// here has no accumulator of its own (that one uses the global network,
+    /// which tests may replace): the cells whose content or keys changed are
+    /// marked by comparing snapshots, as `Board::make` would.
+    #[test]
+    fn built_in_incremental_matches_fresh() {
+        let net = Net::parse(EMBEDDED).unwrap();
+        let snapshot = |b: &Board| -> (Vec<u8>, Vec<[u16; 4]>) {
+            (b.cells.to_vec(), (0..SIZE).map(|c| std::array::from_fn(|d| b.key(c as Pos, d))).collect())
+        };
+        let fresh = |cells: &[u8], keys: &[[u16; 4]], p: usize| {
+            let mut acc = Acc::new(SIZE);
+            for c in all_positions() {
+                acc.mark(c as usize);
+            }
+            *acc.pool(&net, p, cells, keys)
+        };
+        let mut b = Board::new(Rules::SUBJECT);
+        let mut acc = Acc::new(SIZE);
+        for c in all_positions() {
+            acc.mark(c as usize);
+        }
+        let mut prev = snapshot(&b);
+        let mut r = 0x1234_5678_9ABC_DEF1u64;
+        let (mut checked, mut captured) = (0, false);
+        for step in 0..2000 {
+            r ^= r << 13;
+            r ^= r >> 7;
+            r ^= r << 17;
+            if b.ply() > 0 && (r % 4 == 0 || b.ply() > 100) {
+                b.unmake();
+            } else {
+                let m = pos(4 + (r >> 8) as usize % 11, 4 + (r >> 20) as usize % 11);
+                if b.at(m) != EMPTY || !b.is_legal(m, b.side) {
+                    continue;
+                }
+                if b.make(m) != Status::Ongoing {
+                    b.unmake();
+                    continue;
+                }
+            }
+            captured |= b.captures.iter().any(|&c| c > 0);
+            let now = snapshot(&b);
+            for c in all_positions() {
+                let c = c as usize;
+                if now.0[c] != prev.0[c] || now.1[c] != prev.1[c] {
+                    acc.mark(c);
+                }
+            }
+            prev = now;
+            // One perspective now and then, so the other piles up changes.
+            if step % 3 == 0 {
+                acc.pool(&net, step / 3 % 2, &prev.0, &prev.1);
+            }
+            if step % 5 == 0 {
+                for p in 0..2 {
+                    assert_eq!(*acc.pool(&net, p, &prev.0, &prev.1), fresh(&prev.0, &prev.1, p), "step {step}");
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked > 100 && captured);
+    }
+
     /// The AVX2 builds of the accumulator update and of the MLP give exactly
     /// what the portable ones do.
     #[cfg(target_arch = "x86_64")]
