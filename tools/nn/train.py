@@ -2,6 +2,11 @@
 
     python train.py train samples.bin net.bin [--epochs 8] [--scale 1000]
     python train.py check samples.bin net.bin   # compare with Rust's samples.bin.eval
+    python train.py score samples.bin net.bin --teacher t.npy   # validation metrics of a net
+
+Distillation: with `--teacher t.npy` (from distill.py, one row per sample,
+one column per teacher network) the target is
+alpha * mean(teacher columns) + (1 - alpha) * game result.
 
 samples.bin comes from `Gomoku --dumpnn` (record layout in src/tune.rs).
 """
@@ -135,7 +140,8 @@ def augment(cells):
     return cells
 
 
-def batches(data, ids, bs, device, shuffle):
+def batches(data, ids, bs, device, shuffle, teacher=None):
+    """Batches of (cells, caps, score, res, teacher probability or None)."""
     order = np.random.permutation(ids) if shuffle else ids
     for i in range(0, len(order), bs):
         sel = np.sort(order[i : i + bs])
@@ -144,20 +150,47 @@ def batches(data, ids, bs, device, shuffle):
         caps = torch.from_numpy(chunk["caps"].copy()).to(device)
         score = torch.from_numpy(chunk["score"].astype(np.int64)).to(device)
         res = torch.from_numpy(chunk["res"].astype(np.int64)).to(device)
-        yield cells, caps, score, res
+        tp = None if teacher is None else torch.from_numpy(teacher[sel]).to(device)
+        yield cells, caps, score, res, tp
 
 
-def evaluate(model, data, ids, args, device):
+def train_target(score, res, tp, args):
+    if tp is None:
+        return targets(score, res, args.scale, args.lam)
+    return args.alpha * tp + (1.0 - args.alpha) * res.float() / 2.0
+
+
+def evaluate(model, data, ids, args, device, teacher=None):
+    """Validation BCE against the training target; with a teacher also returns
+    BCE against the old blend (search score + result), the game result and the
+    teacher, as a dict."""
     model.eval()
-    tot, n = 0.0, 0
+    tot = {"target": 0.0, "blend": 0.0, "result": 0.0, "teacher": 0.0}
+    n = 0
+    bce = lambda logit, t: F.binary_cross_entropy_with_logits(logit, t, reduction="sum").item()
     with torch.no_grad():
-        for cells, caps, score, res in batches(data, ids, 2048, device, False):
+        for cells, caps, score, res, tp in batches(data, ids, 2048, device, False, teacher):
             logit = model(indices(cells), caps_onehot(caps))
-            t = targets(score, res, args.scale, args.lam)
-            tot += F.binary_cross_entropy_with_logits(logit, t, reduction="sum").item()
-            n += len(t)
+            tot["target"] += bce(logit, train_target(score, res, tp, args))
+            tot["blend"] += bce(logit, targets(score, res, args.scale, args.lam))
+            tot["result"] += bce(logit, res.float() / 2.0)
+            if tp is not None:
+                tot["teacher"] += bce(logit, tp)
+            n += len(res)
     model.train()
-    return tot / max(n, 1)
+    return {k: v / max(n, 1) for k, v in tot.items()}
+
+
+def fmt(m):
+    return f"target {m['target']:.5f} (blend {m['blend']:.5f}, result {m['result']:.5f}, teacher {m['teacher']:.5f})"
+
+
+def load_teacher(args, n):
+    if not args.teacher:
+        return None
+    t = np.load(args.teacher)
+    assert len(t) == n, f"teacher has {len(t)} rows, samples {n}"
+    return t.reshape(n, -1).mean(axis=1).astype(np.float32)
 
 
 def export(model, path, scale):
@@ -205,7 +238,9 @@ def train(args):
     games = data["game"]  # opening key: games sharing an opening stay on one side
     test = np.nonzero(games % 20 == 0)[0]
     tr = np.nonzero(games % 20 != 0)[0]
-    print(f"{len(data)} positions, {len(tr)} train / {len(test)} validation, device {device}", flush=True)
+    teacher = load_teacher(args, len(data))
+    print(f"{len(data)} positions, {len(tr)} train / {len(test)} validation, device {device}, hidden {args.hidden}"
+          + (f", teacher {args.teacher} alpha {args.alpha}" if teacher is not None else ""), flush=True)
     model = Net(args.hidden).to(device)
     head = list(model.l1.parameters()) + list(model.l2.parameters()) + [model.cell_bias]
     opt = torch.optim.AdamW(
@@ -213,15 +248,14 @@ def train(args):
     )
     steps = args.epochs * ((len(tr) + args.batch - 1) // args.batch)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=args.lr, total_steps=steps, pct_start=0.05)
-    print(f"start: validation loss {evaluate(model, data, test, args, device):.5f}", flush=True)
     best = None
     for ep in range(args.epochs):
         t0 = time.time()
         tot, n = 0.0, 0
-        for cells, caps, score, res in batches(data, tr, args.batch, device, True):
+        for cells, caps, score, res, tp in batches(data, tr, args.batch, device, True, teacher):
             cells = augment(cells)
             logit = model(indices(cells), caps_onehot(caps))
-            t = targets(score, res, args.scale, args.lam)
+            t = train_target(score, res, tp, args)
             loss = F.binary_cross_entropy_with_logits(logit, t)
             opt.zero_grad(set_to_none=True)
             loss.backward()
@@ -229,13 +263,23 @@ def train(args):
             sched.step()
             tot += loss.item() * len(t)
             n += len(t)
-        v = evaluate(model, data, test, args, device)
-        print(f"epoch {ep + 1}: train {tot / n:.5f} validation {v:.5f} ({time.time() - t0:.0f}s)", flush=True)
-        if best is None or v < best:
-            best = v
+        m = evaluate(model, data, test, args, device, teacher)
+        print(f"epoch {ep + 1}: train {tot / n:.5f} | validation {fmt(m)} ({time.time() - t0:.0f}s)", flush=True)
+        if best is None or m["target"] < best:
+            best = m["target"]
             export(model, args.net, args.scale)
     q, _ = load(args.net, device)
-    print(f"best validation {best:.5f}, after quantization {evaluate(q, data, test, args, device):.5f} -> {args.net}")
+    print(f"best validation {best:.5f}; after quantization {fmt(evaluate(q, data, test, args, device, teacher))} -> {args.net}")
+
+
+def score(args):
+    """Validation metrics of an existing network on these samples."""
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    data = np.memmap(args.samples, dtype=REC, mode="r")
+    test = np.nonzero(data["game"] % 20 == 0)[0]
+    teacher = load_teacher(args, len(data))
+    model, _ = load(args.net, device)
+    print(f"{args.net} on {len(test)} validation positions: {fmt(evaluate(model, data, test, args, device, teacher))}")
 
 
 def check(args):
@@ -247,7 +291,7 @@ def check(args):
     model.eval()
     with torch.no_grad():
         out = []
-        for cells, caps, _, _ in batches(data, np.arange(n), 1024, device, False):
+        for cells, caps, _, _, _ in batches(data, np.arange(n), 1024, device, False):
             out.append(model(indices(cells), caps_onehot(caps)).cpu().numpy())
     py = np.concatenate(out)
     diff = np.abs(py - rust[:n])
@@ -257,7 +301,7 @@ def check(args):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=["train", "check"])
+    ap.add_argument("mode", choices=["train", "check", "score"])
     ap.add_argument("samples")
     ap.add_argument("net")
     ap.add_argument("--epochs", type=int, default=8)
@@ -266,5 +310,7 @@ if __name__ == "__main__":
     ap.add_argument("--hidden", type=int, default=32)
     ap.add_argument("--scale", type=float, default=1850.0, help="eval units per logit (Texel K of the engine that made the data)")
     ap.add_argument("--lam", type=float, default=0.75, help="weight of the search score vs the game result")
+    ap.add_argument("--teacher", help="distill.py teacher.npy: train on the teacher's win probability")
+    ap.add_argument("--alpha", type=float, default=1.0, help="weight of the teacher vs the game result")
     a = ap.parse_args()
-    train(a) if a.mode == "train" else check(a)
+    {"train": train, "check": check, "score": score}[a.mode](a)
