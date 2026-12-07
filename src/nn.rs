@@ -24,8 +24,11 @@
 //! content of the cell itself; those cells are recomputed lazily, only for the
 //! perspective an evaluation asks for.
 //!
-//! Weights are integers for the table (`Q` = 1.0) and floats for the MLP. The
-//! network shipped in `nets/small-nn.bin` is built into the executable; the
+//! Weights are integers for the table (`Q` = 1.0) and floats for the MLP.
+//! Table rows are added in i16 lanes when the loader proves that no partial
+//! sum can overflow (i32 lanes otherwise), and the accumulator update and the
+//! MLP are compiled for AVX2 too, picked at run time when the CPU has it (the
+//! crate itself targets baseline x86-64). The network shipped in `nets/small-nn.bin` is built into the executable; the
 //! `GOMOKU_NN` environment variable names another file to use instead.
 
 use std::sync::OnceLock;
@@ -43,15 +46,31 @@ const CAPS: usize = 10;
 /// threat lives on a handful of cells, and averaging over the whole board
 /// would make its signal tiny compared with the capture inputs).
 const POOL_DIV: f32 = 32.0;
+/// Largest hidden layer a file may ask for.
+const MAX_H: usize = 256;
+
+/// One vector of `D` fixed-point lanes.
+type Lanes = [i16; D];
+
+/// Lanes on a cache line of their own: a table row or a cell vector is then
+/// one cache-line fetch (a heap allocation is only 16-byte aligned, which
+/// splits every 64-byte row over two lines) and AVX2 loads never straddle
+/// lines.
+#[derive(Clone, Copy)]
+#[repr(C, align(64))]
+struct Line(Lanes);
 
 pub struct Net {
-    /// ROWS x D, fixed point: the own-view table, then the opponent-view table.
-    e: Vec<i16>,
+    /// ROWS rows of D, fixed point: the own-view table, then the opponent-view table.
+    e: Vec<Line>,
     /// `view[c][key]`: view of a line key by the player with stone code `c + 1`.
     view: &'static [Vec<u16>; 2],
-    cell_bias: [i16; D],
+    cell_bias: Lanes,
+    /// No partial sum of a cell vector can leave the i16 range (checked when
+    /// loading), so the rows are added in i16 lanes; otherwise in i32 lanes,
+    /// saturated at the end.
+    narrow: bool,
     h: usize,
-    /// h x (D + CAPS), row-major.
     /// First layer, transposed: (D + CAPS) x h, so the hidden layer is a sum of rows.
     w1t: Vec<f32>,
     b1: Vec<f32>,
@@ -139,7 +158,7 @@ impl Net {
         let b1 = f(h);
         let w2 = f(h);
         let b2 = f(1)[0];
-        Net { e, view: view_tables(), cell_bias, h, w1t: transpose(&w1, h), b1, w2, b2, scale: 1000.0 }
+        Net::new(e, cell_bias, h, transpose(&w1, h), b1, w2, b2, 1000.0)
     }
 
     /// File layout (little endian): b"GMN2", u32 D, u32 H, f32 scale,
@@ -158,7 +177,7 @@ impl Net {
         let u32_ = |s: &[u8]| u32::from_le_bytes(s.try_into().unwrap()) as usize;
         let d = u32_(take(4)?);
         let h = u32_(take(4)?);
-        if d != D || h == 0 || h > 256 {
+        if d != D || h == 0 || h > MAX_H {
             return Err(format!("unsupported shape D={d} H={h}"));
         }
         let scale = f32::from_le_bytes(take(4)?.try_into().unwrap());
@@ -172,12 +191,42 @@ impl Net {
         let b2 = f32s(take(4)?)[0];
         let mut cell_bias = [0i16; D];
         cell_bias.copy_from_slice(&cb);
-        Ok(Net { e, view: view_tables(), cell_bias, h, w1t: transpose(&w1, h), b1, w2, b2, scale })
+        Ok(Net::new(e, cell_bias, h, transpose(&w1, h), b1, w2, b2, scale))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new(e: Vec<i16>, cell_bias: Lanes, h: usize, w1t: Vec<f32>, b1: Vec<f32>, w2: Vec<f32>, b2: f32, scale: f32) -> Net {
+        let e = e.chunks_exact(D).map(|r| Line(r.try_into().unwrap())).collect();
+        let mut net = Net { e, view: view_tables(), cell_bias, narrow: false, h, w1t, b1, w2, b2, scale };
+        net.narrow = net.fits_i16();
+        net
+    }
+
+    /// Whether every partial sum of a cell vector stays within i16: the bias
+    /// plus, for each of the 4 directions, the largest own-view and
+    /// opponent-view rows in absolute value.
+    fn fits_i16(&self) -> bool {
+        let mut bound = [0i64; D];
+        for i in 0..D {
+            bound[i] = (self.cell_bias[i] as i64).abs();
+        }
+        for rows in self.e.chunks_exact(VIEW_ROWS) {
+            let mut max = [0i64; D];
+            for Line(row) in rows {
+                for i in 0..D {
+                    max[i] = max[i].max((row[i] as i64).abs());
+                }
+            }
+            for i in 0..D {
+                bound[i] += 4 * max[i];
+            }
+        }
+        bound.iter().all(|&b| b <= i16::MAX as i64)
     }
 
     #[inline(always)]
-    fn row(&self, idx: usize) -> &[i16] {
-        &self.e[idx * D..idx * D + D]
+    fn row(&self, idx: usize) -> &Lanes {
+        &self.e[idx].0
     }
 
     /// Table row of the view of player `who` (0 black, 1 white) on a line with
@@ -193,11 +242,75 @@ impl Net {
         t * VIEW_ROWS + rel * SIDE * SIDE + self.view[who][key as usize] as usize
     }
 
+    /// Pre-activation vector of a cell from its content and 4 line keys.
+    #[inline(always)]
+    fn cell_vector(&self, p: usize, center: u8, keys: &[u16; 4]) -> Lanes {
+        // All 8 rows are looked up before any is added, so their loads (the
+        // table does not fit in L1) overlap. Plain loops, not
+        // `array::from_fn`: the AVX2 build of `Acc::refresh` would call that
+        // out of line.
+        let mut rows = [0usize; 8];
+        for (j, &k) in keys.iter().enumerate() {
+            rows[2 * j] = self.index(0, p, center, k);
+            rows[2 * j + 1] = self.index(1, 1 - p, center, k);
+        }
+        if self.narrow {
+            // No overflow (checked by `fits_i16` when loading), so this is
+            // the exact sum.
+            let mut v = self.cell_bias;
+            for r in rows {
+                let r = self.row(r);
+                for i in 0..D {
+                    v[i] = v[i].wrapping_add(r[i]);
+                }
+            }
+            return v;
+        }
+        // Wide weights: accumulate in 32 bits; anything beyond i16 is far
+        // outside the clipping range [0, Q], so saturating the result is exact.
+        let mut v = [0i32; D];
+        for i in 0..D {
+            v[i] = self.cell_bias[i] as i32;
+        }
+        for r in rows {
+            let r = self.row(r);
+            for i in 0..D {
+                v[i] += r[i] as i32;
+            }
+        }
+        let mut out = [0i16; D];
+        for i in 0..D {
+            out[i] = v[i].clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        }
+        out
+    }
+
     /// Logit for the side whose accumulator is `pool`, with `own`/`opp`
     /// captured pairs.
     pub fn head(&self, pool: &[i32; D], own: u8, opp: u8) -> f32 {
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: the CPU supports AVX2.
+            return unsafe { self.head_avx2(pool, own, opp) };
+        }
+        self.head_impl(pool, own, opp)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn head_avx2(&self, pool: &[i32; D], own: u8, opp: u8) -> f32 {
+        self.head_impl(pool, own, opp)
+    }
+
+    /// The same float operations in the same order whatever the target (AVX2
+    /// only widens the lanes of the first layer, and Rust never fuses
+    /// `a + w * x`), so the logit is bit for bit that of the plain code.
+    #[inline(always)]
+    fn head_impl(&self, pool: &[i32; D], own: u8, opp: u8) -> f32 {
         let h = self.h;
-        let mut acc = self.b1.clone();
+        let mut buf = [0.0f32; MAX_H];
+        let acc = &mut buf[..h];
+        acc.copy_from_slice(&self.b1);
         // The capture inputs are one-hot: add their two rows.
         for i in [D + own.min(4) as usize, D + 5 + opp.min(4) as usize] {
             for (a, w) in acc.iter_mut().zip(&self.w1t[i * h..(i + 1) * h]) {
@@ -206,6 +319,10 @@ impl Net {
         }
         let norm = 1.0 / (POOL_DIV * Q as f32);
         for i in 0..D {
+            // A zero input adds nothing (lanes clipped to 0 on every cell).
+            if pool[i] == 0 {
+                continue;
+            }
             let x = pool[i] as f32 * norm;
             for (a, w) in acc.iter_mut().zip(&self.w1t[i * h..(i + 1) * h]) {
                 *a += w * x;
@@ -231,8 +348,37 @@ fn transpose(w1: &[f32], h: usize) -> Vec<f32> {
 }
 
 #[inline(always)]
-fn crelu(v: i16) -> i32 {
-    (v as i32).clamp(0, Q)
+fn crelu(v: i16) -> i16 {
+    v.clamp(0, Q as i16)
+}
+
+/// A set of board cells: bitset for membership, list for iteration.
+#[derive(Clone)]
+struct CellSet {
+    bits: Vec<u64>,
+    list: Vec<u16>,
+}
+
+impl CellSet {
+    fn new(size: usize) -> CellSet {
+        CellSet { bits: vec![0; size.div_ceil(64)], list: Vec::with_capacity(size) }
+    }
+
+    #[inline(always)]
+    fn insert(&mut self, c: usize) {
+        let (w, b) = (c >> 6, 1u64 << (c & 63));
+        if self.bits[w] & b == 0 {
+            self.bits[w] |= b;
+            self.list.push(c as u16);
+        }
+    }
+
+    #[inline(always)]
+    fn pop(&mut self) -> Option<usize> {
+        let c = self.list.pop()? as usize;
+        self.bits[c >> 6] &= !(1u64 << (c & 63));
+        Some(c)
+    }
 }
 
 /// Per-board accumulators for both perspectives, updated lazily: a move only
@@ -240,78 +386,64 @@ fn crelu(v: i16) -> i32 {
 /// those cells (for the perspective asked) when an evaluation needs it.
 #[derive(Clone)]
 pub struct Acc {
-    /// Pre-activation vector of each cell, per perspective.
-    f: Vec<[[i16; D]; 2]>,
+    /// Clipped vector of each cell, per perspective.
+    g: [Vec<Line>; 2],
     /// Sum over board cells of the clipped cell vectors, per perspective.
     pool: [[i32; D]; 2],
-    /// Cells to recompute, per perspective (bitset + list).
-    dirty_bits: [Vec<u64>; 2],
-    dirty: [Vec<u16>; 2],
+    /// Cells to recompute, per perspective.
+    dirty: [CellSet; 2],
 }
 
 impl Acc {
     pub fn new(size: usize) -> Acc {
-        let words = size.div_ceil(64);
         Acc {
-            f: vec![[[0; D]; 2]; size],
+            g: [vec![Line([0; D]); size], vec![Line([0; D]); size]],
             pool: [[0; D]; 2],
-            dirty_bits: [vec![0; words], vec![0; words]],
-            dirty: [Vec::with_capacity(size), Vec::with_capacity(size)],
+            dirty: [CellSet::new(size), CellSet::new(size)],
         }
     }
 
     /// Cell `c` changed (content or a line key).
     #[inline(always)]
     pub fn mark(&mut self, c: usize) {
-        for p in 0..2 {
-            let (w, b) = (c >> 6, 1u64 << (c & 63));
-            if self.dirty_bits[p][w] & b == 0 {
-                self.dirty_bits[p][w] |= b;
-                self.dirty[p].push(c as u16);
-            }
-        }
+        self.dirty[0].insert(c);
+        self.dirty[1].insert(c);
     }
 
     /// Pooled vector of perspective `p`, bringing the dirty cells up to date
     /// from the board's `cells` and `keys`.
     pub fn pool(&mut self, net: &Net, p: usize, cells: &[u8], keys: &[[u16; 4]]) -> &[i32; D] {
-        while let Some(c) = self.dirty[p].pop() {
-            let c = c as usize;
-            self.dirty_bits[p][c >> 6] &= !(1u64 << (c & 63));
-            let v = net.cell_vector(p, cells[c], &keys[c]);
-            let old = &self.f[c][p];
-            for i in 0..D {
-                self.pool[p][i] += crelu(v[i]) - crelu(old[i]);
-            }
-            self.f[c][p] = v;
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: the CPU supports AVX2.
+            unsafe { self.refresh_avx2(net, p, cells, keys) };
+            return &self.pool[p];
         }
+        self.refresh(net, p, cells, keys);
         &self.pool[p]
     }
-}
 
-impl Net {
-    /// Pre-activation vector of a cell from its content and 4 line keys.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn refresh_avx2(&mut self, net: &Net, p: usize, cells: &[u8], keys: &[[u16; 4]]) {
+        self.refresh(net, p, cells, keys)
+    }
+
     #[inline(always)]
-    fn cell_vector(&self, p: usize, center: u8, keys: &[u16; 4]) -> [i16; D] {
-        // Accumulate in 32 bits; anything beyond i16 is far outside the
-        // clipping range [0, Q], so saturating the result is exact.
-        let mut v = [0i32; D];
-        for i in 0..D {
-            v[i] = self.cell_bias[i] as i32;
-        }
-        for &k in keys {
-            for (t, who) in [(0, p), (1, 1 - p)] {
-                let r = self.row(self.index(t, who, center, k));
-                for i in 0..D {
-                    v[i] += r[i] as i32;
-                }
+    fn refresh(&mut self, net: &Net, p: usize, cells: &[u8], keys: &[[u16; 4]]) {
+        let pool = &mut self.pool[p];
+        let g = &mut self.g[p];
+        while let Some(c) = self.dirty[p].pop() {
+            let mut v = net.cell_vector(p, cells[c], &keys[c]);
+            for x in v.iter_mut() {
+                *x = crelu(*x);
             }
+            let old = &g[c].0;
+            for i in 0..D {
+                pool[i] += (v[i] - old[i]) as i32;
+            }
+            g[c] = Line(v);
         }
-        let mut out = [0i16; D];
-        for i in 0..D {
-            out[i] = v[i].clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-        }
-        out
     }
 }
 
@@ -323,7 +455,57 @@ mod tests {
 
     #[test]
     fn built_in_network_loads() {
-        assert!(Net::parse(EMBEDDED).is_ok(), "nets/small-nn.bin");
+        let net = Net::parse(EMBEDDED).expect("nets/small-nn.bin");
+        // The fast path: rows added in i16 lanes.
+        assert!(net.narrow);
+    }
+
+    /// The wide (i32) path computes the same cell vectors as the narrow one.
+    #[test]
+    fn narrow_and_wide_agree() {
+        let net = Net::parse(EMBEDDED).unwrap();
+        let wide = Net { narrow: false, ..Net::parse(EMBEDDED).unwrap() };
+        for b in random_boards(11, 8) {
+            for c in all_positions() {
+                let keys = std::array::from_fn(|d| b.key(c, d));
+                for p in 0..2 {
+                    assert_eq!(net.cell_vector(p, b.at(c), &keys), wide.cell_vector(p, b.at(c), &keys));
+                }
+            }
+        }
+        // Rows too large for i16 sums select the wide path.
+        let mut e = vec![1i16; ROWS * D];
+        e[5] = 9000;
+        e[VIEW_ROWS * D + 5] = 9000;
+        assert!(!Net::new(e, [0; D], 1, vec![0.0; D + CAPS], vec![0.0], vec![0.0], 0.0, 1.0).narrow);
+    }
+
+    /// The AVX2 builds of the accumulator update and of the MLP give exactly
+    /// what the portable ones do.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_matches_portable() {
+        if !is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let net = Net::parse(EMBEDDED).unwrap();
+        for b in random_boards(23, 16) {
+            let keys: Vec<[u16; 4]> = (0..SIZE).map(|c| std::array::from_fn(|d| b.key(c as Pos, d))).collect();
+            let mut acc = Acc::new(SIZE);
+            for c in all_positions() {
+                acc.mark(c as usize);
+            }
+            let mut plain = acc.clone();
+            for p in 0..2 {
+                // SAFETY: AVX2 detected above.
+                unsafe { acc.refresh_avx2(&net, p, &b.cells, &keys) };
+                plain.refresh(&net, p, &b.cells, &keys);
+                assert_eq!(acc.pool[p], plain.pool[p]);
+                let (own, opp) = (b.captures[p], b.captures[1 - p]);
+                let fast = unsafe { net.head_avx2(&acc.pool[p], own, opp) };
+                assert_eq!(fast.to_bits(), net.head_impl(&plain.pool[p], own, opp).to_bits());
+            }
+        }
     }
 
     /// Boards after random legal moves near the centre (captures happen).
