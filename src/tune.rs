@@ -313,9 +313,13 @@ pub fn dump_nn(paths: &[String], out: &str, policy: bool, filter_blunders: bool)
         }
     };
     // With a network named by GOMOKU_NN, also write its logit for each record
-    // to `<out>.eval` (f32 LE), to check the trainer computes the same thing.
+    // to `<out>.eval` (f32 LE), to check the trainer computes the same thing;
+    // with a policy head, its logits for the 361 cells to `<out>.pol` (f32 LE,
+    // record cell order, NaN on occupied cells).
     let net = std::env::var_os("GOMOKU_NN").and_then(|_| crate::nn::net());
-    let mut evals = net.and_then(|_| std::fs::File::create(format!("{out}.eval")).ok()).map(std::io::BufWriter::new);
+    let create = |ext: &str| std::fs::File::create(format!("{out}.{ext}")).ok().map(std::io::BufWriter::new);
+    let mut evals = net.and_then(|_| create("eval"));
+    let mut pols = net.filter(|n| n.has_policy()).and_then(|_| create("pol"));
     let mut s = Searcher::new(Board::new(Rules::SUBJECT), Params { tt_bits: 1, nn: net.is_some(), ..Params::default() });
     let (mut games, mut n, mut blunders) = (0u32, 0usize, 0usize);
     for path in paths {
@@ -376,6 +380,16 @@ pub fn dump_nn(paths: &[String], out: &str, policy: bool, filter_blunders: bool)
                         if let (Some(ev), Some(x)) = (evals.as_mut(), s.board.nn_logit(b.side as usize)) {
                             let _ = ev.write_all(&x.to_le_bytes());
                         }
+                        if let (Some(pw), Some(acc)) = (pols.as_mut(), s.board.nn_acc(b.side as usize)) {
+                            for p in all_positions() {
+                                let x = if b.at(p) == EMPTY {
+                                    acc.net().cell_policy(acc, b.side as usize, p as usize)
+                                } else {
+                                    f32::NAN
+                                };
+                                let _ = pw.write_all(&x.to_le_bytes());
+                            }
+                        }
                         n += 1;
                     }
                 }
@@ -386,8 +400,8 @@ pub fn dump_nn(paths: &[String], out: &str, policy: bool, filter_blunders: bool)
         }
     }
     let _ = w.flush();
-    if let Some(mut ev) = evals {
-        let _ = ev.flush();
+    for mut f in [evals, pols].into_iter().flatten() {
+        let _ = f.flush();
     }
     if filter_blunders {
         eprintln!("{games} games, {n} positions ({blunders} blunder moves masked) -> {out}");
