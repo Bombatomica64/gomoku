@@ -309,28 +309,37 @@ impl Board {
         self.weights
     }
 
-    /// Change the evaluation weights, recomputing all per-cell values.
-    /// Turn the learned evaluation on (if a network is loaded) or off.
+    /// Turn the learned evaluation on (if a network is loaded) or off:
+    /// `alt` picks the alternate network (`nn::net_for`).
     pub fn set_nn(&mut self, on: bool, alt: bool) {
-        self.nn = None;
-        if !on {
-            return;
-        }
-        if crate::nn::net_for(alt).is_some() {
-            let mut acc = crate::nn::Acc::new(SIZE);
-            acc.alt = alt;
+        self.set_nn_net(if on { crate::nn::net_for(alt) } else { None });
+    }
+
+    /// Evaluate with `net` (None: the handcrafted evaluation).
+    pub fn set_nn_net(&mut self, net: Option<&'static crate::nn::Net>) {
+        self.nn = net.map(|net| {
+            let mut acc = crate::nn::Acc::new(net, SIZE);
             for p in all_positions() {
                 acc.mark(p as usize);
             }
-            self.nn = Some(acc);
-        }
+            acc
+        });
     }
 
-    /// Learned-evaluation pooled vector for perspective `p` (0 black, 1 white).
-    pub fn nn_pool(&mut self, p: usize) -> Option<[i32; crate::nn::D]> {
+    /// Learned-evaluation accumulators, brought up to date for perspective
+    /// `p` (0 black, 1 white).
+    pub fn nn_acc(&mut self, p: usize) -> Option<&crate::nn::Acc> {
         let acc = self.nn.as_mut()?;
-        let net = crate::nn::net_for(acc.alt)?;
-        Some(*acc.pool(net, p, &self.cells, &self.keys))
+        acc.refresh(p, &self.cells, &self.keys);
+        Some(acc)
+    }
+
+    /// Learned-evaluation logit for perspective `p` (its win probability is
+    /// `sigmoid(logit)`).
+    pub fn nn_logit(&mut self, p: usize) -> Option<f32> {
+        let (own, opp) = (self.captures[p], self.captures[1 - p]);
+        let acc = self.nn_acc(p)?;
+        Some(acc.net().head(acc.pool(p), own, opp))
     }
 
     pub fn set_weights(&mut self, w: CellWeights) {

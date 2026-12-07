@@ -373,8 +373,7 @@ pub fn dump_nn(paths: &[String], out: &str, policy: bool, filter_blunders: bool)
                             rec.push((quiet as u8) | ((blunder as u8) << 1));
                         }
                         let _ = w.write_all(&rec);
-                        if let (Some(ev), Some(net), Some(pool)) = (evals.as_mut(), net, s.board.nn_pool(b.side as usize)) {
-                            let x = net.head(&pool, cm, co);
+                        if let (Some(ev), Some(x)) = (evals.as_mut(), s.board.nn_logit(b.side as usize)) {
                             let _ = ev.write_all(&x.to_le_bytes());
                         }
                         n += 1;

@@ -367,13 +367,9 @@ impl Searcher {
 
     /// Static evaluation from the point of view of the side to move.
     pub fn evaluate(&mut self) -> i32 {
-        if self.board.nn.is_some() {
-            let me = self.board.side as usize;
-            if let (Some(pool), Some(net)) = (self.board.nn_pool(me), crate::nn::net_for(self.params.nn_alt)) {
-                let b = &self.board;
-                let logit = net.head(&pool, b.captures[me], b.captures[1 - me]);
-                return ((logit * net.scale) as i32).clamp(-30000, 30000);
-            }
+        if let Some(logit) = self.board.nn_logit(self.board.side as usize) {
+            let scale = self.board.nn.as_ref().map_or(0.0, |acc| acc.net().scale);
+            return ((logit * scale) as i32).clamp(-30000, 30000);
         }
         let b = &self.board;
         let me = b.side as usize;
