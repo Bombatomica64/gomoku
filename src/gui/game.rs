@@ -162,14 +162,21 @@ pub enum Controller {
     Ai,
 }
 
-/// Optional neural networks (bonus). Off, the AI uses the handcrafted,
-/// Texel-tuned evaluation.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Neural networks (bonus). The learned evaluation is on by default (it
+/// beats the handcrafted, Texel-tuned one by about 70 Elo); switched off, the
+/// AI uses the handcrafted evaluation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Neural {
     /// Evaluate positions with the small learned network (`nets/small-nn.bin`).
     pub eval: bool,
     /// Order the root moves with the transformer's policy (`nets/transformer.bin`).
     pub guide: bool,
+}
+
+impl Default for Neural {
+    fn default() -> Self {
+        Neural { eval: true, guide: false }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

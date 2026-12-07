@@ -152,7 +152,8 @@ impl GomokuApp {
                             })),
                     )
                     .child(div().text_sm().text_color(theme.muted_foreground).child(
-                        "Off by default: the AI uses its handcrafted evaluation, tuned on self-play. \
+                        "The learned evaluation is on by default (distilled from the transformer); \
+                         switched off, the AI uses its handcrafted evaluation, tuned on self-play. \
                          The Min-Max search is the same either way.",
                     )),
             )
