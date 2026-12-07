@@ -7,7 +7,7 @@ use crate::search::*;
 use std::io::{BufRead, Write};
 
 /// A few middle-game positions reached by fixed move sequences.
-fn bench_boards() -> Vec<Board> {
+pub fn bench_boards() -> Vec<Board> {
     let games: [&[(usize, usize)]; 4] = [
         &[(9, 9), (10, 10), (9, 10), (10, 9), (8, 11), (11, 8)],
         &[(9, 9), (9, 10), (10, 10), (8, 8), (11, 11), (12, 12), (10, 9), (10, 11), (11, 9)],

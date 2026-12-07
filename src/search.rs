@@ -69,6 +69,14 @@ pub struct Params {
     /// and the hash move are always kept.
     pub tf_keep: usize,
     pub tf_cut: u32,
+    /// Ordering bonus from the learned evaluation's policy head (0 = off):
+    /// at plies up to `nn_pol_ply` of Normal and Defend3 nodes, the softmax of
+    /// the policy logits over the candidate moves at temperature
+    /// `nn_pol_temp` (hundredths) times `nn_pol`, kept out of the LMR
+    /// decision. Needs `nn` and a network with a policy head.
+    pub nn_pol: i32,
+    pub nn_pol_ply: usize,
+    pub nn_pol_temp: u32,
 }
 
 impl Default for Params {
@@ -99,6 +107,9 @@ impl Default for Params {
             tf_temp: 100,
             tf_keep: 0,
             tf_cut: 0,
+            nn_pol: 0,
+            nn_pol_ply: 4,
+            nn_pol_temp: 100,
         }
     }
 }
@@ -148,6 +159,9 @@ impl Params {
                 ("tft", None) => self.tf_temp = v.clamp(10, 1000) as u32,
                 ("tfkeep", None) => self.tf_keep = v.max(0) as usize,
                 ("tfcut", None) => self.tf_cut = v.clamp(0, 10000) as u32,
+                ("nnpol", None) => self.nn_pol = v.clamp(0, 100_000) as i32,
+                ("nnpolply", None) => self.nn_pol_ply = v.clamp(0, MAX_PLY as i64 - 1) as usize,
+                ("nnpolt", None) => self.nn_pol_temp = v.clamp(10, 1000) as u32,
                 _ => return Err(format!("unknown parameter {k}")),
             }
         }
@@ -308,9 +322,10 @@ pub struct Searcher {
     helper_id: usize,
     /// Transformer policy for the root position, indexed by `Pos`.
     prior: Option<Arc<Vec<f32>>>,
-    /// Ordering bonus each root move got from the prior (`tf_mode` 1), so LMR
-    /// can judge the move without it.
-    root_bonus: Vec<i32>,
+    /// Ordering bonus each move got from a prior (`tf_mode` 1 at the root,
+    /// `nn_pol`), per ply and `Pos`, so LMR can judge the move without it.
+    /// Plies beyond the end get no such bonus.
+    ord_bonus: Vec<Vec<i32>>,
 }
 
 impl Searcher {
@@ -346,7 +361,7 @@ impl Searcher {
             is_helper: false,
             helper_id: 0,
             prior: None,
-            root_bonus: vec![0; SIZE],
+            ord_bonus: vec![vec![0; SIZE]],
         }
     }
 
@@ -543,6 +558,11 @@ impl Searcher {
                 out.push((c, s));
             }
         }
+        if let Some(bonus) = self.ord_bonus.get_mut(ply) {
+            for m in out.iter() {
+                bonus[m.0 as usize] = 0;
+            }
+        }
         let mut narrow = false;
         if ply == 0 && matches!(kind, Gen::Normal | Gen::Defend3) {
             if let Some(prior) = &self.prior {
@@ -557,12 +577,15 @@ impl Searcher {
                     for m in out.iter_mut() {
                         let q = if z > 0.0 { prior[m.0 as usize].powf(inv_t) / z } else { 0.0 };
                         let bonus = (q * k) as i32;
-                        self.root_bonus[m.0 as usize] = bonus;
+                        self.ord_bonus[0][m.0 as usize] = bonus;
                         m.1 += bonus;
                     }
                     narrow = self.params.tf_keep > 0;
                 }
             }
+        }
+        if self.params.nn_pol > 0 && ply <= self.params.nn_pol_ply && matches!(kind, Gen::Normal | Gen::Defend3) {
+            self.add_policy_bonus(ply, out);
         }
         out.sort_unstable_by(|a, b| b.1.cmp(&a.1));
         let w = self.params.width[ply.min(self.params.width.len() - 1)];
@@ -578,7 +601,7 @@ impl Searcher {
                 let mut i = 0;
                 out.retain(|&(c, s)| {
                     i += 1;
-                    i <= keep || c == tt_move || s - self.root_bonus[c as usize] >= 600 || prior[c as usize] >= cut
+                    i <= keep || c == tt_move || s - self.ord_bonus[0][c as usize] >= 600 || prior[c as usize] >= cut
                 });
             }
         }
@@ -589,6 +612,34 @@ impl Searcher {
             }
         }
         kind
+    }
+
+    /// Learned-policy ordering bonus (`nn_pol`), added to `out` and recorded
+    /// in `ord_bonus[ply]`. Nothing without a policy head.
+    fn add_policy_bonus(&mut self, ply: usize, out: &mut [(Pos, i32)]) {
+        let me = self.board.side as usize;
+        let Some(acc) = self.board.nn_acc(me) else { return };
+        let net = acc.net();
+        if !net.has_policy() || out.is_empty() {
+            return;
+        }
+        let inv_t = 100.0 / self.params.nn_pol_temp as f32;
+        let mut p: Vec<f32> = out.iter().map(|m| net.cell_policy(acc, me, m.0 as usize) * inv_t).collect();
+        let max = p.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut z = 0.0;
+        for x in p.iter_mut() {
+            *x = (*x - max).exp();
+            z += *x;
+        }
+        if self.ord_bonus.len() <= ply {
+            self.ord_bonus.resize(ply + 1, vec![0; SIZE]);
+        }
+        let k = self.params.nn_pol as f32 / z;
+        for (m, &x) in out.iter_mut().zip(&p) {
+            let bonus = (x * k) as i32;
+            self.ord_bonus[ply][m.0 as usize] += bonus;
+            m.1 += bonus;
+        }
     }
 
     // ---------------------------------------------------------------- transposition table
@@ -705,12 +756,8 @@ impl Searcher {
                 -self.negamax(new_depth, -beta, -alpha, ply + 1)
             } else {
                 let mut r = 0;
-                // With tf_mode 1 the prior's bonus does not exempt a root move from LMR.
-                let ord = if ply == 0 && self.params.tf_mode != 0 && self.prior.is_some() {
-                    ord - self.root_bonus[m as usize]
-                } else {
-                    ord
-                };
+                // Prior bonuses (tf_mode 1, nn_pol) do not exempt a move from LMR.
+                let ord = ord - self.ord_bonus.get(ply).map_or(0, |b| b[m as usize]);
                 if self.params.lmr && kind == Gen::Normal && depth >= 3 && i >= 3 && ord < 600 {
                     r = if i >= 8 { 2 } else { 1 };
                 }
@@ -1261,5 +1308,47 @@ mod tests {
             b.make(r.best);
             assert!(b.is_legal(pos(8, 8), WHITE), "no restriction afterwards");
         }
+    }
+
+    /// Depth-7 searches of the bench positions with `spec` and the learned
+    /// evaluation `net` (None: handcrafted): (best move, score, nodes) each.
+    fn bench_searches(spec: &str, net: Option<&'static crate::nn::Net>) -> Vec<(String, i32, u64)> {
+        let mut p = Params { time_ms: 60_000, hard_ms: 60_000, max_depth: 7, nn: net.is_some(), ..Params::default() };
+        p.apply(spec).unwrap();
+        crate::cli::bench_boards()
+            .into_iter()
+            .map(|b| {
+                let mut s = Searcher::new(b, p.clone());
+                s.board.set_nn_net(net);
+                let r = s.search(|_| {});
+                (pos_name(r.best), r.score, r.nodes)
+            })
+            .collect()
+    }
+
+    /// Results of `bench_searches` before the policy bonus, the per-ply bonus
+    /// bookkeeping and the D = 64 network existed.
+    #[test]
+    fn searches_unchanged_without_nnpol() {
+        let want = |v: [(&str, i32, u64); 4]| v.map(|(m, s, n)| (m.to_string(), s, n)).to_vec();
+        let built_in = Some(crate::nn::built_in());
+        let learned = want([("N12", 2178, 9404), ("J10", 1382, 11065), ("L8", 1991, 10817), ("L8", 3771, 33834)]);
+        assert_eq!(bench_searches("", built_in), learned);
+        assert_eq!(bench_searches("nnpol=3000", built_in), learned, "no policy head: nnpol does nothing");
+        let handcrafted = want([("N12", 2254, 11593), ("J10", 1988, 7747), ("M12", 1350, 12428), ("L8", 3948, 24846)]);
+        assert_eq!(bench_searches("nnpol=3000", None), handcrafted);
+    }
+
+    /// With a policy head, `nnpol=0` searches as if the head were not there,
+    /// and `nnpol` > 0 changes the search.
+    #[test]
+    fn nnpol_zero_ignores_the_policy_head() {
+        use crate::nn::Net;
+        let with_head: &'static Net = Box::leak(Box::new(Net::random(21, 16, true, true)));
+        let without: &'static Net = Box::leak(Box::new(Net::random(21, 16, true, true).without_policy()));
+        let plain = bench_searches("", Some(without));
+        assert_eq!(bench_searches("", Some(with_head)), plain);
+        assert_eq!(bench_searches("nnpol=0,nnpolply=8", Some(with_head)), plain);
+        assert_ne!(bench_searches("nnpol=3000", Some(with_head)), plain);
     }
 }
