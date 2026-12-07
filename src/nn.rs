@@ -326,6 +326,85 @@ mod tests {
         assert!(Net::parse(EMBEDDED).is_ok(), "nets/small-nn.bin");
     }
 
+    /// Boards after random legal moves near the centre (captures happen).
+    fn random_boards(seed: u64, count: usize) -> Vec<Board> {
+        let mut r = seed | 1;
+        let mut next = move || {
+            r ^= r << 13;
+            r ^= r >> 7;
+            r ^= r << 17;
+            r
+        };
+        let mut out = Vec::new();
+        while out.len() < count {
+            let mut b = Board::new(Rules::SUBJECT);
+            let plies = 8 + next() as usize % 60;
+            while b.ply() < plies {
+                let p = pos(4 + next() as usize % 11, 4 + next() as usize % 11);
+                if b.at(p) != EMPTY || !b.is_legal(p, b.side) {
+                    continue;
+                }
+                if b.make(p) != Status::Ongoing {
+                    b.unmake();
+                    break;
+                }
+            }
+            out.push(b);
+        }
+        out
+    }
+
+    /// Logits of `net` for both perspectives of each board, as f32 bits,
+    /// from accumulators built from scratch.
+    fn logits(net: &Net, boards: &[Board]) -> Vec<u32> {
+        let mut out = Vec::new();
+        for b in boards {
+            let keys: Vec<[u16; 4]> = (0..SIZE).map(|c| std::array::from_fn(|d| b.key(c as Pos, d))).collect();
+            let mut acc = Acc::new(SIZE);
+            for c in all_positions() {
+                acc.mark(c as usize);
+            }
+            for p in 0..2 {
+                let pool = *acc.pool(net, p, &b.cells, &keys);
+                out.push(net.head(&pool, b.captures[p], b.captures[1 - p]).to_bits());
+            }
+        }
+        out
+    }
+
+    /// Logits of the built-in network for both perspectives of
+    /// `random_boards(0x5EED_1B, 48)`, as f32 bits, recorded with the
+    /// straightforward i32 implementation (main at 4732a66): the optimised
+    /// code must give them bit for bit.
+    const BUILT_IN_LOGITS: [u32; 96] = [
+        0xbf67ea7a, 0x40802ff4, 0xbe1e00d8, 0x40469398, 0x3fde347e, 0x3ff5f93a, 0x3dd18230, 0x403837f9,
+        0x40a7a12e, 0xbf19fa1c, 0x3f566247, 0x40702ed8, 0xbe640aac, 0x403a3f20, 0x3fdc88e7, 0x3f746090,
+        0xbf9d959c, 0x40aa109c, 0x407a2fe1, 0xbf81887e, 0xbf9cb308, 0x4093f21c, 0xbf8165ea, 0x401eea73,
+        0x3ff1b49c, 0x3f721ef8, 0x3fec5486, 0xbe9f5e1f, 0x406560e9, 0xc0859f5e, 0x401a58a1, 0x400fb22d,
+        0x40410c21, 0x3f4620da, 0x4016f1e1, 0x3f65f65c, 0xbe1c1a17, 0x3fe39288, 0x4016e534, 0x3f1828ef,
+        0x3fb1ae52, 0x400ffcb6, 0x3ed31c2e, 0x402d81f4, 0x407b6add, 0xbb307a00, 0x402748fb, 0xbea16e71,
+        0x3f0f6c49, 0x405263aa, 0x3fe292a6, 0x3f475186, 0x3f806872, 0x3fd92710, 0xbfd1f63b, 0x404d4181,
+        0x40669b28, 0xbd964174, 0x3ffeeedd, 0x3fb645b8, 0x3f2ba00e, 0x3fc13cbe, 0x409a3590, 0xbfbfed94,
+        0x40236a9d, 0xbcabc640, 0x400330b0, 0x3f0461be, 0x3fb45517, 0x3ffce1fa, 0x40223aba, 0x3f49a9b2,
+        0x3f609e60, 0x3fd904db, 0x4071b8a2, 0xbf6cd4d8, 0x4028fe0c, 0x3f0feac7, 0x3f67da12, 0x3fb6e85c,
+        0x3e9cd868, 0x402e8416, 0x3f66960c, 0x400900f5, 0x3f9fc29a, 0x3fac1392, 0x40148c6c, 0x3f9c4973,
+        0x4068478b, 0xbfae94cf, 0xbf3aaa77, 0x4081ffb6, 0x3e4e84f0, 0x3f926ea2, 0x400509e9, 0x3f31cee2,
+    ];
+
+    #[test]
+    fn built_in_logits_are_exact() {
+        let net = Net::parse(EMBEDDED).unwrap();
+        let boards = random_boards(0x5EED_1B, 48);
+        assert!(boards.iter().filter(|b| b.captures.iter().any(|&c| c > 0)).count() >= 5, "want captures");
+        let got = logits(&net, &boards);
+        if std::env::var("PRINT_LOGITS").is_ok() {
+            for chunk in got.chunks(8) {
+                println!("{}", chunk.iter().map(|v| format!("{v:#010x},")).collect::<Vec<_>>().join(" "));
+            }
+        }
+        assert_eq!(got, BUILT_IN_LOGITS);
+    }
+
     /// Incremental updates (moves, captures, undo) must match a fresh
     /// computation from the board.
     #[test]
