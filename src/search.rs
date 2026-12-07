@@ -54,6 +54,8 @@ pub struct Params {
     /// Take the transformer from `GOMOKU_TF_ALT` instead (arena comparisons
     /// of two networks).
     pub tf_alt: bool,
+    /// Take the learned evaluation from `GOMOKU_NN_ALT` instead (arena).
+    pub nn_alt: bool,
 }
 
 impl Default for Params {
@@ -79,6 +81,7 @@ impl Default for Params {
             nn: false,
             tf: 0,
             tf_alt: false,
+            nn_alt: false,
         }
     }
 }
@@ -123,6 +126,7 @@ impl Params {
                 ("nn", None) => self.nn = v != 0,
                 ("tf", None) => self.tf = v.max(0) as i32,
                 ("tfalt", None) => self.tf_alt = v != 0,
+                ("nnalt", None) => self.nn_alt = v != 0,
                 _ => return Err(format!("unknown parameter {k}")),
             }
         }
@@ -294,7 +298,7 @@ impl Searcher {
     fn with_tt(board: Board, params: Params, tt: Arc<Tt>) -> Searcher {
         let mut board = board;
         board.set_weights(params.cell);
-        board.set_nn(params.nn);
+        board.set_nn(params.nn, params.nn_alt);
         Searcher {
             board,
             params,
@@ -324,7 +328,7 @@ impl Searcher {
     pub fn set_board(&mut self, board: &Board) {
         self.board = board.clone();
         self.board.set_weights(self.params.cell);
-        self.board.set_nn(self.params.nn);
+        self.board.set_nn(self.params.nn, self.params.nn_alt);
     }
 
     pub fn clear(&mut self) {
@@ -340,7 +344,7 @@ impl Searcher {
     pub fn evaluate(&mut self) -> i32 {
         if self.board.nn.is_some() {
             let me = self.board.side as usize;
-            if let (Some(pool), Some(net)) = (self.board.nn_pool(me), crate::nn::net()) {
+            if let (Some(pool), Some(net)) = (self.board.nn_pool(me), crate::nn::net_for(self.params.nn_alt)) {
                 let b = &self.board;
                 let logit = net.head(&pool, b.captures[me], b.captures[1 - me]);
                 return ((logit * net.scale) as i32).clamp(-30000, 30000);

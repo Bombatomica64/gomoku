@@ -81,6 +81,27 @@ pub fn net() -> Option<&'static Net> {
     .as_ref()
 }
 
+static ALT: OnceLock<Option<Net>> = OnceLock::new();
+
+/// A second network from `GOMOKU_NN_ALT`, for arena matches between two
+/// networks (`nnalt=1`).
+pub fn alt_net() -> Option<&'static Net> {
+    ALT.get_or_init(|| {
+        let path = std::env::var("GOMOKU_NN_ALT").map_err(|_| eprintln!("nnalt=1 needs GOMOKU_NN_ALT")).ok()?;
+        std::fs::read(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|b| Net::parse(&b))
+            .map_err(|e| eprintln!("GOMOKU_NN_ALT={path}: {e}"))
+            .ok()
+    })
+    .as_ref()
+}
+
+/// The built-in (or `GOMOKU_NN`) network, or the alternate one.
+pub fn net_for(alt: bool) -> Option<&'static Net> {
+    if alt { alt_net() } else { net() }
+}
+
 /// One side of a line seen by the player with stone code `own`, walking from
 /// the cell outwards over `slots` (nearest first): empties and own stones until
 /// a blocker. Values: blocked after k cells (k = 0..3) by an opponent stone or
@@ -247,6 +268,8 @@ pub struct Acc {
     /// Cells to recompute, per perspective (bitset + list).
     dirty_bits: [Vec<u64>; 2],
     dirty: [Vec<u16>; 2],
+    /// Evaluated with the alternate network (`nnalt=1`).
+    pub alt: bool,
 }
 
 impl Acc {
@@ -257,6 +280,7 @@ impl Acc {
             pool: [[0; D]; 2],
             dirty_bits: [vec![0; words], vec![0; words]],
             dirty: [Vec::with_capacity(size), Vec::with_capacity(size)],
+            alt: false,
         }
     }
 
@@ -333,7 +357,7 @@ mod tests {
         install(Net::random(0xC0FFEE, 8));
         assert!(net().is_some());
         let mut b = Board::new(Rules::SUBJECT);
-        b.set_nn(true);
+        b.set_nn(true, false);
         let mut r = 0x9E37_79B9_7F4A_7C15u64;
         let mut checked = 0;
         for step in 0..3000 {
@@ -355,7 +379,7 @@ mod tests {
             }
             if step % 7 == 0 {
                 let mut fresh = b.clone();
-                fresh.set_nn(true);
+                fresh.set_nn(true, false);
                 for p in 0..2 {
                     assert_eq!(b.nn_pool(p), fresh.nn_pool(p), "pool differs at step {step}");
                 }

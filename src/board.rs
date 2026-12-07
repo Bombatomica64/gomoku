@@ -311,13 +311,14 @@ impl Board {
 
     /// Change the evaluation weights, recomputing all per-cell values.
     /// Turn the learned evaluation on (if a network is loaded) or off.
-    pub fn set_nn(&mut self, on: bool) {
+    pub fn set_nn(&mut self, on: bool, alt: bool) {
         self.nn = None;
         if !on {
             return;
         }
-        if crate::nn::net().is_some() {
+        if crate::nn::net_for(alt).is_some() {
             let mut acc = crate::nn::Acc::new(SIZE);
+            acc.alt = alt;
             for p in all_positions() {
                 acc.mark(p as usize);
             }
@@ -327,8 +328,8 @@ impl Board {
 
     /// Learned-evaluation pooled vector for perspective `p` (0 black, 1 white).
     pub fn nn_pool(&mut self, p: usize) -> Option<[i32; crate::nn::D]> {
-        let net = crate::nn::net()?;
         let acc = self.nn.as_mut()?;
+        let net = crate::nn::net_for(acc.alt)?;
         Some(*acc.pool(net, p, &self.cells, &self.keys))
     }
 
