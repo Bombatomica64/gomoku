@@ -54,6 +54,19 @@ pub struct Params {
     /// Take the transformer from `GOMOKU_TF_ALT` instead (arena comparisons
     /// of two networks).
     pub tf_alt: bool,
+    /// How the root prior enters move ordering. 0: `prior * tf` added to the
+    /// ordering score (which also switches LMR off for boosted moves). 1: the
+    /// prior over the candidate moves, sharpened by temperature `tf_temp`
+    /// (`p^(1/T)`, renormalised), times `tf`, kept out of the LMR decision.
+    pub tf_mode: u8,
+    /// Temperature for `tf_mode` 1, in hundredths (100 = 1.0).
+    pub tf_temp: u32,
+    /// Root narrowing with `tf_mode` 1 (0 = off): beyond the first `tf_keep`
+    /// moves, quiet root moves whose prior is below `tf_cut` / 10000 are not
+    /// searched. Tactical moves (ordering score >= 600 without the prior)
+    /// and the hash move are always kept.
+    pub tf_keep: usize,
+    pub tf_cut: u32,
 }
 
 impl Default for Params {
@@ -79,6 +92,10 @@ impl Default for Params {
             nn: false,
             tf: 0,
             tf_alt: false,
+            tf_mode: 0,
+            tf_temp: 100,
+            tf_keep: 0,
+            tf_cut: 0,
         }
     }
 }
@@ -123,6 +140,10 @@ impl Params {
                 ("nn", None) => self.nn = v != 0,
                 ("tf", None) => self.tf = v.max(0) as i32,
                 ("tfalt", None) => self.tf_alt = v != 0,
+                ("tfmode", None) => self.tf_mode = v.clamp(0, 1) as u8,
+                ("tft", None) => self.tf_temp = v.clamp(10, 1000) as u32,
+                ("tfkeep", None) => self.tf_keep = v.max(0) as usize,
+                ("tfcut", None) => self.tf_cut = v.clamp(0, 10000) as u32,
                 _ => return Err(format!("unknown parameter {k}")),
             }
         }
@@ -283,6 +304,9 @@ pub struct Searcher {
     helper_id: usize,
     /// Transformer policy for the root position, indexed by `Pos`.
     prior: Option<Arc<Vec<f32>>>,
+    /// Ordering bonus each root move got from the prior (`tf_mode` 1), so LMR
+    /// can judge the move without it.
+    root_bonus: Vec<i32>,
 }
 
 impl Searcher {
@@ -318,6 +342,7 @@ impl Searcher {
             is_helper: false,
             helper_id: 0,
             prior: None,
+            root_bonus: vec![0; SIZE],
         }
     }
 
@@ -518,11 +543,24 @@ impl Searcher {
                 out.push((c, s));
             }
         }
+        let mut narrow = false;
         if ply == 0 && matches!(kind, Gen::Normal | Gen::Defend3) {
             if let Some(prior) = &self.prior {
                 let k = self.params.tf as f32;
-                for m in out.iter_mut() {
-                    m.1 += (prior[m.0 as usize] * k) as i32;
+                if self.params.tf_mode == 0 {
+                    for m in out.iter_mut() {
+                        m.1 += (prior[m.0 as usize] * k) as i32;
+                    }
+                } else {
+                    let inv_t = 100.0 / self.params.tf_temp as f32;
+                    let z: f32 = out.iter().map(|m| prior[m.0 as usize].powf(inv_t)).sum();
+                    for m in out.iter_mut() {
+                        let q = if z > 0.0 { prior[m.0 as usize].powf(inv_t) / z } else { 0.0 };
+                        let bonus = (q * k) as i32;
+                        self.root_bonus[m.0 as usize] = bonus;
+                        m.1 += bonus;
+                    }
+                    narrow = self.params.tf_keep > 0;
                 }
             }
         }
@@ -534,6 +572,16 @@ impl Searcher {
             _ => usize::MAX,
         };
         out.truncate(cap);
+        if narrow {
+            if let Some(prior) = &self.prior {
+                let (keep, cut) = (self.params.tf_keep, self.params.tf_cut as f32 / 10000.0);
+                let mut i = 0;
+                out.retain(|&(c, s)| {
+                    i += 1;
+                    i <= keep || c == tt_move || s - self.root_bonus[c as usize] >= 600 || prior[c as usize] >= cut
+                });
+            }
+        }
         if kind == Gen::Win {
             // keep only the winning move candidates; if none is legal, fall back to normal
             if out.is_empty() {
@@ -657,6 +705,12 @@ impl Searcher {
                 -self.negamax(new_depth, -beta, -alpha, ply + 1)
             } else {
                 let mut r = 0;
+                // With tf_mode 1 the prior's bonus does not exempt a root move from LMR.
+                let ord = if ply == 0 && self.params.tf_mode != 0 && self.prior.is_some() {
+                    ord - self.root_bonus[m as usize]
+                } else {
+                    ord
+                };
                 if self.params.lmr && kind == Gen::Normal && depth >= 3 && i >= 3 && ord < 600 {
                     r = if i >= 8 { 2 } else { 1 };
                 }
