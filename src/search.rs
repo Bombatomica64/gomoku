@@ -115,6 +115,10 @@ pub struct Params {
     /// `hmal=1`: history gravity with malus (penalise failed-low quiet moves
     /// before a beta cutoff), giving signed history for move ordering and `lmr2`.
     pub hmal: bool,
+    /// `tteval=1`: cache static evaluations in the 16-byte transposition-table
+    /// entry (shared across SMP threads) and refine interior static evals with
+    /// transposition-table bounds (Rapfi's `computeStaticEval`).
+    pub tteval: bool,
 }
 
 impl Default for Params {
@@ -155,6 +159,7 @@ impl Default for Params {
             wmin: 0,
             lmr2: 0,
             hmal: false,
+            tteval: false,
         }
     }
 }
@@ -214,6 +219,7 @@ impl Params {
                 ("wmin", None) => self.wmin = v.max(0) as usize,
                 ("lmr2", None) => self.lmr2 = v.clamp(0, 300) as i32,
                 ("hmal", None) => self.hmal = v != 0,
+                ("tteval", None) => self.tteval = v != 0,
                 _ => return Err(format!("unknown parameter {k}")),
             }
         }
@@ -221,21 +227,24 @@ impl Params {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+const EVAL_NONE: i16 = i16::MIN;
+
+#[derive(Clone, Copy)]
 struct TTEntry {
     key: u64,
     score: i32,
     mv: Pos,
     depth: i8,
     flag: u8,
+    eval: i16,
 }
 
 /// Lock-free transposition table shared by all search threads. Each slot
 /// stores `key ^ data` and `data`; a torn write makes the XOR check fail, so
 /// readers never see a corrupted entry.
 ///
-/// Data layout: score (bits 0-31), move (32-47), depth (48-55), flag (56-57)
-/// and the search generation (58-63), which only the quiescence store reads.
+/// Data layout (64 bits): signed score (0..21), move (21..31), depth (31..39),
+/// flag (39..41), search generation (41..47), static eval i16 (47..63).
 pub struct Tt {
     slots: Vec<[AtomicU64; 2]>,
     mask: usize,
@@ -275,11 +284,12 @@ impl Tt {
 
     #[inline]
     fn pack(&self, e: &TTEntry) -> u64 {
-        (e.score as u32 as u64)
-            | ((e.mv as u64) << 32)
-            | ((e.depth as u8 as u64) << 48)
-            | ((e.flag as u64) << 56)
-            | ((self.gen.load(Ordering::Relaxed) as u64) << 58)
+        let sc = (e.score.clamp(-1_048_575, 1_048_575) as u32 & 0x1F_FFFF) as u64;
+        sc | ((e.mv as u64 & 0x3FF) << 21)
+            | ((e.depth as u8 as u64) << 31)
+            | ((e.flag as u64 & 3) << 39)
+            | ((self.gen.load(Ordering::Relaxed) as u64 & 63) << 41)
+            | ((e.eval as u16 as u64) << 47)
     }
 
     #[inline]
@@ -292,19 +302,30 @@ impl Tt {
         }
         Some(TTEntry {
             key,
-            score: d as u32 as i32,
-            mv: (d >> 32) as u16,
-            depth: (d >> 48) as u8 as i8,
-            flag: ((d >> 56) & 3) as u8,
+            score: ((d << 43) as i64 >> 43) as i32,
+            mv: ((d >> 21) & 0x3FF) as Pos,
+            depth: (d >> 31) as u8 as i8,
+            flag: ((d >> 39) & 3) as u8,
+            eval: (d >> 47) as u16 as i16,
         })
     }
 
     #[inline]
-    fn store(&self, e: TTEntry) {
+    fn store(&self, mut e: TTEntry) {
         let s = &self.slots[e.key as usize & self.mask];
         if let Some(old) = self.probe(e.key) {
-            if e.depth < old.depth && e.flag != EXACT {
+            if old.flag != EVAL_ONLY && e.depth < old.depth && e.flag != EXACT {
+                if e.eval != EVAL_NONE && old.eval == EVAL_NONE {
+                    let mut merged = old;
+                    merged.eval = e.eval;
+                    let d = self.pack(&merged);
+                    s[0].store(e.key ^ d, Ordering::Relaxed);
+                    s[1].store(d, Ordering::Relaxed);
+                }
                 return;
+            }
+            if e.eval == EVAL_NONE {
+                e.eval = old.eval;
             }
         }
         let d = self.pack(&e);
@@ -316,25 +337,61 @@ impl Tt {
     /// entry (depth >= 0) of the same position, nor one of another position
     /// written in the current search generation.
     #[inline]
-    fn store_q(&self, e: TTEntry) {
+    fn store_q(&self, mut e: TTEntry) {
         let s = &self.slots[e.key as usize & self.mask];
         let k = s[0].load(Ordering::Relaxed);
         let d = s[1].load(Ordering::Relaxed);
-        if d != 0 && (d >> 48) as u8 as i8 >= 0 {
+        if d != 0 {
             let same = k ^ d == e.key;
-            if same || (d >> 58) as u8 == self.gen.load(Ordering::Relaxed) {
-                return;
+            let flag = ((d >> 39) & 3) as u8;
+            if flag != EVAL_ONLY && (d >> 31) as u8 as i8 >= 0 {
+                if same || ((d >> 41) & 63) as u8 == self.gen.load(Ordering::Relaxed) {
+                    return;
+                }
+            }
+            if same && e.eval == EVAL_NONE {
+                e.eval = (d >> 47) as u16 as i16;
             }
         }
         let d = self.pack(&e);
         s[0].store(e.key ^ d, Ordering::Relaxed);
         s[1].store(d, Ordering::Relaxed);
     }
+
+    /// Cache a static evaluation without evicting a current-generation search
+    /// entry of another position.
+    #[inline]
+    fn store_eval(&self, key: u64, eval: i16) {
+        let s = &self.slots[key as usize & self.mask];
+        let k = s[0].load(Ordering::Relaxed);
+        let d = s[1].load(Ordering::Relaxed);
+        if d != 0 {
+            let same = k ^ d == key;
+            let flag = ((d >> 39) & 3) as u8;
+            if same {
+                if (d >> 47) as u16 as i16 != EVAL_NONE {
+                    return;
+                }
+                let nd = (d & !(0xFFFFu64 << 47)) | ((eval as u16 as u64) << 47);
+                s[0].store(key ^ nd, Ordering::Relaxed);
+                s[1].store(nd, Ordering::Relaxed);
+                return;
+            }
+            if flag != EVAL_ONLY && ((d >> 41) & 63) as u8 == self.gen.load(Ordering::Relaxed) {
+                return;
+            }
+        }
+        let e = TTEntry { key, score: 0, mv: NO_POS, depth: -2, flag: EVAL_ONLY, eval };
+        let nd = self.pack(&e);
+        s[0].store(key ^ nd, Ordering::Relaxed);
+        s[1].store(nd, Ordering::Relaxed);
+    }
 }
 
 const EXACT: u8 = 0;
 const LOWER: u8 = 1;
 const UPPER: u8 = 2;
+const EVAL_ONLY: u8 = 3;
 
 #[derive(Clone, Debug, Default)]
 pub struct IterInfo {
@@ -490,6 +547,18 @@ impl Searcher {
         self.evaluate_hand()
     }
 
+    /// Static evaluation reusing a TT-cached value when `tteval` is on.
+    #[inline]
+    fn eval_cached(&mut self, key: u64, tt_eval: i16) -> i32 {
+        if self.params.tteval && tt_eval != EVAL_NONE {
+            return tt_eval as i32;
+        }
+        let v = self.evaluate();
+        if self.params.tteval {
+            self.tt.store_eval(key, v.clamp(-32767, 32767) as i16);
+        }
+        v
+    }
     /// Learned evaluation (side to move), when a network is loaded.
     fn evaluate_nn(&mut self) -> Option<i32> {
         let me = self.board.side as usize;
@@ -817,7 +886,7 @@ impl Searcher {
         } else {
             score
         };
-        self.tt.store(TTEntry { key, score: s, mv, depth: depth.clamp(-1, 127) as i8, flag });
+        self.tt.store(TTEntry { key, score: s, mv, depth: depth.clamp(-1, 127) as i8, flag, eval: EVAL_NONE });
     }
 
     #[inline]
@@ -829,7 +898,7 @@ impl Searcher {
         } else {
             score
         };
-        self.tt.store_q(TTEntry { key, score: s, mv: NO_POS, depth: -1, flag });
+        self.tt.store_q(TTEntry { key, score: s, mv: NO_POS, depth: -1, flag, eval: EVAL_NONE });
     }
 
     #[inline]
@@ -886,15 +955,21 @@ impl Searcher {
 
         let key = self.board.hash;
         let mut tt_move = NO_POS;
+        let mut tt_eval = EVAL_NONE;
+        let mut tt_hit: Option<TTEntry> = None;
         if let Some(e) = self.tt_probe(key) {
-            tt_move = e.mv;
-            if ply > 0 && e.depth as i32 >= depth {
-                let s = Self::from_tt(e.score, ply);
-                match e.flag {
-                    EXACT => return s,
-                    LOWER if s >= beta => return s,
-                    UPPER if s <= alpha => return s,
-                    _ => {}
+            tt_hit = Some(e);
+            tt_eval = e.eval;
+            if e.flag != EVAL_ONLY {
+                tt_move = e.mv;
+                if ply > 0 && e.depth as i32 >= depth {
+                    let s = Self::from_tt(e.score, ply);
+                    match e.flag {
+                        EXACT => return s,
+                        LOWER if s >= beta => return s,
+                        UPPER if s <= alpha => return s,
+                        _ => {}
+                    }
                 }
             }
         }
@@ -912,7 +987,19 @@ impl Searcher {
         let do_rfp = rfp > 0 && depth <= self.params.rfp_depth;
         let do_razor = razor > 0 && depth <= 2;
         if (do_rfp || do_razor) && ply > 0 && beta - alpha == 1 && beta.abs() < MATE_BOUND && self.quiet_node() {
-            let eval = self.evaluate();
+            let mut eval = self.eval_cached(key, tt_eval);
+            if self.params.tteval {
+                if let Some(e) = tt_hit {
+                    if e.flag != EVAL_ONLY {
+                        let ts = Self::from_tt(e.score, ply);
+                        if ts.abs() < MATE_BOUND
+                            && (e.flag == EXACT || (e.flag == LOWER && ts > eval) || (e.flag == UPPER && ts < eval))
+                        {
+                            eval = ts;
+                        }
+                    }
+                }
+            }
             if do_rfp && eval - rfp * depth >= beta {
                 return eval;
             }
@@ -1124,26 +1211,30 @@ impl Searcher {
 
     /// Threat quiescence, with the transposition table when `qtt` is on.
     fn qsearch(&mut self, alpha: i32, beta: i32, ply: usize, qd: usize) -> i32 {
-        if !self.params.qtt {
-            return self.qsearch_body(alpha, beta, ply, qd);
+        if !self.params.qtt && !self.params.tteval {
+            return self.qsearch_body(alpha, beta, ply, qd, EVAL_NONE);
         }
         let key = self.board.hash;
+        let mut tt_eval = EVAL_NONE;
         if let Some(e) = self.tt_probe(key) {
-            let s = Self::from_tt(e.score, ply);
-            let cut = match e.flag {
-                EXACT => true,
-                LOWER => s >= beta,
-                UPPER => s <= alpha,
-                _ => false,
-            };
-            if cut {
-                self.nodes += 1;
-                crate::stat!(crate::stats::Q_NODES, 1);
-                return s;
+            tt_eval = e.eval;
+            if self.params.qtt && e.flag != EVAL_ONLY {
+                let s = Self::from_tt(e.score, ply);
+                let cut = match e.flag {
+                    EXACT => true,
+                    LOWER => s >= beta,
+                    UPPER => s <= alpha,
+                    _ => false,
+                };
+                if cut {
+                    self.nodes += 1;
+                    crate::stat!(crate::stats::Q_NODES, 1);
+                    return s;
+                }
             }
         }
-        let v = self.qsearch_body(alpha, beta, ply, qd);
-        if !self.stop {
+        let v = self.qsearch_body(alpha, beta, ply, qd, tt_eval);
+        if self.params.qtt && !self.stop {
             let flag = if v >= beta {
                 LOWER
             } else if v > alpha {
@@ -1158,7 +1249,7 @@ impl Searcher {
 
     /// Threat quiescence: resolve immediate wins and forced defences against fours
     /// so that the static evaluation is only applied to "quiet" positions.
-    fn qsearch_body(&mut self, mut alpha: i32, beta: i32, ply: usize, qd: usize) -> i32 {
+    fn qsearch_body(&mut self, mut alpha: i32, beta: i32, ply: usize, qd: usize, tt_eval: i16) -> i32 {
         self.nodes += 1;
         crate::stat!(crate::stats::Q_NODES, 1);
         #[cfg(feature = "stats")]
@@ -1282,7 +1373,7 @@ impl Searcher {
             return best;
         }
 
-        let mut stand = self.evaluate();
+        let mut stand = self.eval_cached(self.board.hash, tt_eval);
         crate::stat!(crate::stats::STAND, 1);
         #[cfg(feature = "stats")]
         {
