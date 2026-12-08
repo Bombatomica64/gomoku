@@ -109,6 +109,12 @@ pub struct Params {
     /// use `width` as-is). Lets deeper plies stay wider when `lmp` / deeper LMR
     /// prune by remaining depth instead of ply.
     pub wmin: usize,
+    /// `lmr2=S`: logarithmic heuristic/history-guided LMR strength in percent
+    /// (e.g. `75`, `100`, `125`; 0 = off, use the baseline fixed 1/2-ply LMR).
+    pub lmr2: i32,
+    /// `hmal=1`: history gravity with malus (penalise failed-low quiet moves
+    /// before a beta cutoff), giving signed history for move ordering and `lmr2`.
+    pub hmal: bool,
 }
 
 impl Default for Params {
@@ -147,6 +153,8 @@ impl Default for Params {
             lmp: 0,
             lmp_depth: 4,
             wmin: 0,
+            lmr2: 0,
+            hmal: false,
         }
     }
 }
@@ -204,6 +212,8 @@ impl Params {
                 ("lmp", None) => self.lmp = v.max(0) as usize,
                 ("lmpd", None) => self.lmp_depth = v.clamp(0, 20) as i32,
                 ("wmin", None) => self.wmin = v.max(0) as usize,
+                ("lmr2", None) => self.lmr2 = v.clamp(0, 300) as i32,
+                ("hmal", None) => self.hmal = v != 0,
                 _ => return Err(format!("unknown parameter {k}")),
             }
         }
@@ -370,6 +380,22 @@ enum Gen {
 const ORD_ATT: [i32; NP4] = [0, 20, 30, 70, 90, 400, 650, 750, 450, 1200, 6000, 12000, 200000];
 const ORD_DEF: [i32; NP4] = [0, 10, 15, 40, 50, 300, 450, 500, 250, 700, 4000, 6000, 100000];
 const ORD_PAT: [i32; NPAT] = [0, 1, 2, 3, 6, 6, 14, 14, 30, 40];
+
+/// Precomputed `ln(depth) * ln(idx + 1)` table for `lmr2`.
+fn lmr_log(depth: i32, idx: usize) -> f32 {
+    static LUT: std::sync::OnceLock<[[f32; 64]; 64]> = std::sync::OnceLock::new();
+    let t = LUT.get_or_init(|| {
+        let mut a = [[0.0f32; 64]; 64];
+        for d in 1..64 {
+            let ld = (d as f32).ln();
+            for i in 1..64 {
+                a[d][i] = ld * ((i + 1) as f32).ln();
+            }
+        }
+        a
+    });
+    t[(depth as usize).min(63)][idx.min(63)]
+}
 
 pub struct Searcher {
     pub board: Board,
@@ -573,7 +599,20 @@ impl Searcher {
         } else if self.killers[ply][1] == c {
             s += 200;
         }
-        s + (self.history[me][ci] >> 6).min(250)
+        let hist = if self.params.hmal {
+            (self.history[me][ci] >> 6).clamp(-250, 250)
+        } else {
+            (self.history[me][ci] >> 6).min(250)
+        };
+        s + hist
+    }
+
+    #[inline]
+    fn update_history(&mut self, me: usize, m: Pos, bonus: i32) {
+        const HIST_MAX: i32 = 16384;
+        let h = &mut self.history[me][m as usize];
+        let b = bonus.clamp(-HIST_MAX, HIST_MAX);
+        *h += b - (*h * b.abs()) / HIST_MAX;
     }
 
     fn gen_moves(&mut self, ply: usize, tt_move: Pos, out: &mut Vec<(Pos, i32)>) -> Gen {
@@ -913,8 +952,12 @@ impl Searcher {
                             k[0] = m;
                         }
                     }
-                    let h = &mut self.history[me as usize][m as usize];
-                    *h = (*h + depth * depth * 16).min(1 << 20);
+                    if self.params.hmal {
+                        self.update_history(me as usize, m, depth * depth * 16);
+                    } else {
+                        let h = &mut self.history[me as usize][m as usize];
+                        *h = (*h + depth * depth * 16).min(1 << 20);
+                    }
                     self.tt_store(key, depth, score, LOWER, m, ply);
                     return score;
                 }
@@ -983,8 +1026,31 @@ impl Searcher {
                 } else {
                     ord
                 };
-                if self.params.lmr && kind == Gen::Normal && depth >= 3 && i >= 3 && ord < 600 {
-                    r = if i >= 8 { 2 } else { 1 };
+                if self.params.lmr && kind == Gen::Normal && ord < 600 {
+                    if self.params.lmr2 > 0 {
+                        if depth >= 2 && i >= 1 + usize::from(ply == 0) {
+                            let mut red = (0.35 + (self.params.lmr2 as f32 / 100.0) * 0.60 * lmr_log(depth, i)) as i32;
+                            if beta - orig_alpha > 1 {
+                                red -= 1;
+                            }
+                            if self.killers[ply][0] == m || self.killers[ply][1] == m {
+                                red -= 1;
+                            }
+                            if ord >= 300 {
+                                red -= 1;
+                            } else if ord < 40 {
+                                red += 1;
+                            }
+                            if self.params.hmal {
+                                red -= self.history[me as usize][m as usize] / 6000;
+                            } else if self.history[me as usize][m as usize] >= 8192 {
+                                red -= 1;
+                            }
+                            r = red.clamp(0, (new_depth - 1).max(0));
+                        }
+                    } else if depth >= 3 && i >= 3 {
+                        r = if i >= 8 { 2 } else { 1 };
+                    }
                 }
                 let mut s = -self.negamax(new_depth - r, -alpha - 1, -alpha, ply + 1);
                 if s > alpha && r > 0 {
@@ -1022,8 +1088,20 @@ impl Searcher {
                                 k[0] = m;
                             }
                         }
-                        let h = &mut self.history[me as usize][m as usize];
-                        *h = (*h + depth * depth * 16).min(1 << 20);
+                        if self.params.hmal {
+                            let bonus = depth * depth * 16;
+                            self.update_history(me as usize, m, bonus);
+                            if kind == Gen::Normal {
+                                for &(pm, pord) in &moves[..i] {
+                                    if pord < 600 {
+                                        self.update_history(me as usize, pm, -bonus);
+                                    }
+                                }
+                            }
+                        } else {
+                            let h = &mut self.history[me as usize][m as usize];
+                            *h = (*h + depth * depth * 16).min(1 << 20);
+                        }
                         break;
                     }
                 }
