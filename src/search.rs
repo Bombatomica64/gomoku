@@ -4,7 +4,7 @@
 
 use crate::board::*;
 use crate::pattern::*;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -46,6 +46,10 @@ pub struct Params {
     /// `time_ms`, the search may continue up to here to finish it. Once
     /// `min_depth` is done, `time_ms` applies again.
     pub hard_ms: u64,
+    /// Node budget per move (0 = off): the search stops once the main thread
+    /// has searched this many nodes. With `threads=1` and a long `time`, it
+    /// gives fixed-node games that compare evaluations independently of speed.
+    pub nodes: u64,
     /// Use the learned evaluation (`nn.rs`) when a network is loaded.
     pub nn: bool,
     /// Root move-ordering bonus per unit of transformer policy probability
@@ -67,6 +71,66 @@ pub struct Params {
     /// and the hash move are always kept.
     pub tf_keep: usize,
     pub tf_cut: u32,
+    // Rapfi-style search levers below are all off by default; with every one
+    // of them off the search is unchanged.
+    /// `qtt=1`: transposition table in the quiescence search. A quiescence
+    /// node probes the table and cuts on a stored bound (every entry is at
+    /// least as deep as quiescence), and stores its result at depth -1. Such a
+    /// store never replaces an entry of the same position with depth >= 0, nor
+    /// an entry of another position written by negamax in the current search.
+    pub qtt: bool,
+    /// `ttfirst=1`: search the hash move before generating the other moves,
+    /// and skip `gen_moves` when it fails high. Only away from the root and in
+    /// positions whose generation is `Normal`, or `Defend3` when the hash move
+    /// is one of the four cells (see `ttfirst_kind`).
+    pub ttfirst: bool,
+    /// `rfp=M`: reverse futility pruning (static null move). At a non-PV node
+    /// with remaining depth <= `rfpd`, in a quiet position (`quiet_node`: no
+    /// five threat, open-three threat or capture win for either side), return
+    /// the static evaluation when it is >= `beta + M * depth`. Calls the
+    /// evaluation at those interior nodes, so pair it with `tteval`. 0 = off.
+    pub rfp: i32,
+    /// `rfpd=D`: maximum remaining depth for `rfp`.
+    pub rfp_depth: i32,
+    /// `razor=M`: razoring. At a non-PV node with remaining depth 1 or 2, in a
+    /// quiet position (as for `rfp`) where the side to move has no open-four or
+    /// four-three move, when the static evaluation is below `alpha - M *
+    /// depth`, run the quiescence search and return its value if it fails low.
+    /// 0 = off.
+    pub razor: i32,
+    /// `lmp=K`: late move-count pruning. At a non-PV `Gen::Normal` node with
+    /// remaining depth <= `lmpd`, once at least `K + depth` moves have been
+    /// searched and a non-losing move exists (`best > -MATE_BOUND`), stop
+    /// searching quiet moves (`ord < 600`). 0 = off.
+    pub lmp: usize,
+    /// `lmpd=D`: maximum remaining depth for `lmp`.
+    pub lmp_depth: i32,
+    /// `wmin=W`: minimum move-generation beam width across all plies (0 = off,
+    /// use `width` as-is). Lets deeper plies stay wider when `lmp` / deeper LMR
+    /// prune by remaining depth instead of ply.
+    pub wmin: usize,
+    /// `lmr2=S`: logarithmic heuristic/history-guided LMR strength in percent
+    /// (e.g. `75`, `100`, `125`; 0 = off, use the baseline fixed 1/2-ply LMR).
+    pub lmr2: i32,
+    /// `hmal=1`: history gravity with malus (penalise failed-low quiet moves
+    /// before a beta cutoff), giving signed history for move ordering and `lmr2`.
+    pub hmal: bool,
+    /// `tteval=1`: cache static evaluations in the 16-byte transposition-table
+    /// entry (shared across SMP threads) and refine interior static evals with
+    /// transposition-table bounds (Rapfi's `computeStaticEval`).
+    pub tteval: bool,
+    /// `impr=1`: track the static-evaluation improving trend (`eval[ply] >
+    /// eval[ply-2]`) to tighten `rfp` when improving and increase `lmp`/`lmr2`
+    /// pruning/reductions when not improving.
+    pub impr: bool,
+    /// `fp=M`: move-level futility pruning. At a non-PV `Gen::Normal` node with
+    /// remaining depth 1 or 2, in a quiet position, when `eval + M * depth <=
+    /// alpha` and at least one move has been searched (`best > -MATE_BOUND`),
+    /// stop searching quiet moves (`ord < 600`). 0 = off.
+    pub fp: i32,
+    /// `iir=D`: internal iterative reduction. Away from the root, when no hash
+    /// move is available and `depth >= D`, reduce `depth` by 1. 0 = off.
+    pub iir: i32,
 }
 
 impl Default for Params {
@@ -89,6 +153,7 @@ impl Default for Params {
             id_cut: 42,
             min_depth: 10,
             hard_ms: 1000,
+            nodes: 0,
             nn: false,
             tf: 0,
             tf_alt: false,
@@ -96,6 +161,20 @@ impl Default for Params {
             tf_temp: 100,
             tf_keep: 0,
             tf_cut: 0,
+            qtt: true,
+            ttfirst: false,
+            rfp: 1500,
+            rfp_depth: 3,
+            razor: 1500,
+            lmp: 2,
+            lmp_depth: 4,
+            wmin: 12,
+            lmr2: 150,
+            hmal: true,
+            tteval: true,
+            impr: true,
+            fp: 1500,
+            iir: 4,
         }
     }
 }
@@ -137,6 +216,7 @@ impl Params {
                 ("id_cut", None) => self.id_cut = v.clamp(1, 100) as u64,
                 ("min_depth", None) => self.min_depth = v as i32,
                 ("hard", None) => self.hard_ms = v.max(0) as u64,
+                ("nodes", None) => self.nodes = v.max(0) as u64,
                 ("nn", None) => self.nn = v != 0,
                 ("tf", None) => self.tf = v.max(0) as i32,
                 ("tfalt", None) => self.tf_alt = v != 0,
@@ -144,6 +224,20 @@ impl Params {
                 ("tft", None) => self.tf_temp = v.clamp(10, 1000) as u32,
                 ("tfkeep", None) => self.tf_keep = v.max(0) as usize,
                 ("tfcut", None) => self.tf_cut = v.clamp(0, 10000) as u32,
+                ("qtt", None) => self.qtt = v != 0,
+                ("ttfirst", None) => self.ttfirst = v != 0,
+                ("rfp", None) => self.rfp = v.max(0) as i32,
+                ("rfpd", None) => self.rfp_depth = v.clamp(0, 20) as i32,
+                ("razor", None) => self.razor = v.max(0) as i32,
+                ("lmp", None) => self.lmp = v.max(0) as usize,
+                ("lmpd", None) => self.lmp_depth = v.clamp(0, 20) as i32,
+                ("wmin", None) => self.wmin = v.max(0) as usize,
+                ("lmr2", None) => self.lmr2 = v.clamp(0, 300) as i32,
+                ("hmal", None) => self.hmal = v != 0,
+                ("tteval", None) => self.tteval = v != 0,
+                ("impr", None) => self.impr = v != 0,
+                ("fp", None) => self.fp = v.max(0) as i32,
+                ("iir", None) => self.iir = v.clamp(0, 20) as i32,
                 _ => return Err(format!("unknown parameter {k}")),
             }
         }
@@ -151,21 +245,29 @@ impl Params {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+const EVAL_NONE: i16 = i16::MIN;
+const EVAL_NONE_I32: i32 = i32::MIN;
+
+#[derive(Clone, Copy)]
 struct TTEntry {
     key: u64,
     score: i32,
     mv: Pos,
     depth: i8,
     flag: u8,
+    eval: i16,
 }
 
 /// Lock-free transposition table shared by all search threads. Each slot
 /// stores `key ^ data` and `data`; a torn write makes the XOR check fail, so
 /// readers never see a corrupted entry.
+///
+/// Data layout (64 bits): signed score (0..21), move (21..31), depth (31..39),
+/// flag (39..41), search generation (41..47), static eval i16 (47..63).
 pub struct Tt {
     slots: Vec<[AtomicU64; 2]>,
     mask: usize,
+    gen: AtomicU8,
 }
 
 impl Tt {
@@ -176,11 +278,11 @@ impl Tt {
             let mut v: Vec<[AtomicU64; 2]> = Vec::new();
             if v.try_reserve_exact(n).is_ok() {
                 v.resize_with(n, || [AtomicU64::new(0), AtomicU64::new(0)]);
-                return Tt { slots: v, mask: n - 1 };
+                return Tt { slots: v, mask: n - 1, gen: AtomicU8::new(0) };
             }
             if bits <= 10 {
                 let v = (0..1024).map(|_| [AtomicU64::new(0), AtomicU64::new(0)]).collect();
-                return Tt { slots: v, mask: 1023 };
+                return Tt { slots: v, mask: 1023, gen: AtomicU8::new(0) };
             }
             bits -= 1;
         }
@@ -193,9 +295,20 @@ impl Tt {
         }
     }
 
+    /// Start a new search generation (entries of older ones become replaceable
+    /// by quiescence stores).
+    fn new_search(&self) {
+        self.gen.store(self.gen.load(Ordering::Relaxed).wrapping_add(1) & 63, Ordering::Relaxed);
+    }
+
     #[inline]
-    fn pack(e: &TTEntry) -> u64 {
-        (e.score as u32 as u64) | ((e.mv as u64) << 32) | ((e.depth as u8 as u64) << 48) | ((e.flag as u64) << 56)
+    fn pack(&self, e: &TTEntry) -> u64 {
+        let sc = (e.score.clamp(-1_048_575, 1_048_575) as u32 & 0x1F_FFFF) as u64;
+        sc | ((e.mv as u64 & 0x3FF) << 21)
+            | ((e.depth as u8 as u64) << 31)
+            | ((e.flag as u64 & 3) << 39)
+            | ((self.gen.load(Ordering::Relaxed) as u64 & 63) << 41)
+            | ((e.eval as u16 as u64) << 47)
     }
 
     #[inline]
@@ -208,30 +321,96 @@ impl Tt {
         }
         Some(TTEntry {
             key,
-            score: d as u32 as i32,
-            mv: (d >> 32) as u16,
-            depth: (d >> 48) as u8 as i8,
-            flag: ((d >> 56) & 3) as u8,
+            score: ((d << 43) as i64 >> 43) as i32,
+            mv: ((d >> 21) & 0x3FF) as Pos,
+            depth: (d >> 31) as u8 as i8,
+            flag: ((d >> 39) & 3) as u8,
+            eval: (d >> 47) as u16 as i16,
         })
     }
 
     #[inline]
-    fn store(&self, e: TTEntry) {
+    fn store(&self, mut e: TTEntry) {
         let s = &self.slots[e.key as usize & self.mask];
         if let Some(old) = self.probe(e.key) {
-            if e.depth < old.depth && e.flag != EXACT {
+            if old.flag != EVAL_ONLY && e.depth < old.depth && e.flag != EXACT {
+                if e.eval != EVAL_NONE && old.eval == EVAL_NONE {
+                    let mut merged = old;
+                    merged.eval = e.eval;
+                    let d = self.pack(&merged);
+                    s[0].store(e.key ^ d, Ordering::Relaxed);
+                    s[1].store(d, Ordering::Relaxed);
+                }
+                return;
+            }
+            if e.eval == EVAL_NONE {
+                e.eval = old.eval;
+            }
+        }
+        let d = self.pack(&e);
+        s[0].store(e.key ^ d, Ordering::Relaxed);
+        s[1].store(d, Ordering::Relaxed);
+    }
+
+    /// Store a quiescence result (depth < 0). It never replaces a negamax
+    /// entry (depth >= 0) of the same position, nor one of another position
+    /// written in the current search generation.
+    #[inline]
+    fn store_q(&self, mut e: TTEntry) {
+        let s = &self.slots[e.key as usize & self.mask];
+        let k = s[0].load(Ordering::Relaxed);
+        let d = s[1].load(Ordering::Relaxed);
+        if d != 0 {
+            let same = k ^ d == e.key;
+            let flag = ((d >> 39) & 3) as u8;
+            if flag != EVAL_ONLY && (d >> 31) as u8 as i8 >= 0 {
+                if same || ((d >> 41) & 63) as u8 == self.gen.load(Ordering::Relaxed) {
+                    return;
+                }
+            }
+            if same && e.eval == EVAL_NONE {
+                e.eval = (d >> 47) as u16 as i16;
+            }
+        }
+        let d = self.pack(&e);
+        s[0].store(e.key ^ d, Ordering::Relaxed);
+        s[1].store(d, Ordering::Relaxed);
+    }
+
+    /// Cache a static evaluation without evicting a current-generation search
+    /// entry of another position.
+    #[inline]
+    fn store_eval(&self, key: u64, eval: i16) {
+        let s = &self.slots[key as usize & self.mask];
+        let k = s[0].load(Ordering::Relaxed);
+        let d = s[1].load(Ordering::Relaxed);
+        if d != 0 {
+            let same = k ^ d == key;
+            let flag = ((d >> 39) & 3) as u8;
+            if same {
+                if (d >> 47) as u16 as i16 != EVAL_NONE {
+                    return;
+                }
+                let nd = (d & !(0xFFFFu64 << 47)) | ((eval as u16 as u64) << 47);
+                s[0].store(key ^ nd, Ordering::Relaxed);
+                s[1].store(nd, Ordering::Relaxed);
+                return;
+            }
+            if flag != EVAL_ONLY && ((d >> 41) & 63) as u8 == self.gen.load(Ordering::Relaxed) {
                 return;
             }
         }
-        let d = Self::pack(&e);
-        s[0].store(e.key ^ d, Ordering::Relaxed);
-        s[1].store(d, Ordering::Relaxed);
+        let e = TTEntry { key, score: 0, mv: NO_POS, depth: -2, flag: EVAL_ONLY, eval };
+        let nd = self.pack(&e);
+        s[0].store(key ^ nd, Ordering::Relaxed);
+        s[1].store(nd, Ordering::Relaxed);
     }
 }
 
 const EXACT: u8 = 0;
 const LOWER: u8 = 1;
 const UPPER: u8 = 2;
+const EVAL_ONLY: u8 = 3;
 
 #[derive(Clone, Debug, Default)]
 pub struct IterInfo {
@@ -278,11 +457,28 @@ const ORD_ATT: [i32; NP4] = [0, 20, 30, 70, 90, 400, 650, 750, 450, 1200, 6000, 
 const ORD_DEF: [i32; NP4] = [0, 10, 15, 40, 50, 300, 450, 500, 250, 700, 4000, 6000, 100000];
 const ORD_PAT: [i32; NPAT] = [0, 1, 2, 3, 6, 6, 14, 14, 30, 40];
 
+/// Precomputed `ln(depth) * ln(idx + 1)` table for `lmr2`.
+fn lmr_log(depth: i32, idx: usize) -> f32 {
+    static LUT: std::sync::OnceLock<[[f32; 64]; 64]> = std::sync::OnceLock::new();
+    let t = LUT.get_or_init(|| {
+        let mut a = [[0.0f32; 64]; 64];
+        for d in 1..64 {
+            let ld = (d as f32).ln();
+            for i in 1..64 {
+                a[d][i] = ld * ((i + 1) as f32).ln();
+            }
+        }
+        a
+    });
+    t[(depth as usize).min(63)][idx.min(63)]
+}
+
 pub struct Searcher {
     pub board: Board,
     pub params: Params,
     tt: Arc<Tt>,
     killers: [[Pos; 2]; MAX_PLY],
+    static_evals: [i32; MAX_PLY],
     history: Vec<[i32; SIZE]>,
     move_bufs: Vec<Vec<(Pos, i32)>>,
     mark: Vec<u32>,
@@ -324,6 +520,7 @@ impl Searcher {
             params,
             tt,
             killers: [[NO_POS; 2]; MAX_PLY],
+            static_evals: [EVAL_NONE_I32; MAX_PLY],
             history: vec![[0; SIZE]; 2],
             move_bufs: (0..MAX_PLY + 1).map(|_| Vec::with_capacity(128)).collect(),
             mark: vec![0; SIZE],
@@ -364,13 +561,46 @@ impl Searcher {
     /// Static evaluation from the point of view of the side to move.
     pub fn evaluate(&mut self) -> i32 {
         if self.board.nn.is_some() {
-            let me = self.board.side as usize;
-            if let (Some(pool), Some(net)) = (self.board.nn_pool(me), crate::nn::net()) {
-                let b = &self.board;
-                let logit = net.head(&pool, b.captures[me], b.captures[1 - me]);
-                return ((logit * net.scale) as i32).clamp(-30000, 30000);
+            if let Some(v) = self.evaluate_nn() {
+                return v;
             }
         }
+        self.evaluate_hand()
+    }
+
+    /// Static evaluation reusing a TT-cached value when `tteval` is on.
+    #[inline]
+    fn eval_cached(&mut self, key: u64, tt_eval: i16) -> i32 {
+        if self.params.tteval && tt_eval != EVAL_NONE {
+            return tt_eval as i32;
+        }
+        let v = self.evaluate();
+        if self.params.tteval {
+            self.tt.store_eval(key, v.clamp(-32767, 32767) as i16);
+        }
+        v
+    }
+    /// Learned evaluation (side to move), when a network is loaded.
+    fn evaluate_nn(&mut self) -> Option<i32> {
+        let me = self.board.side as usize;
+        #[cfg(feature = "stats")]
+        let t0 = Instant::now();
+        let pool = self.board.nn_pool(me)?;
+        let net = crate::nn::net()?;
+        #[cfg(feature = "stats")]
+        let t1 = Instant::now();
+        let b = &self.board;
+        let logit = net.head(&pool, b.captures[me], b.captures[1 - me]);
+        crate::stat!(crate::stats::EVAL_NN, 1);
+        crate::stat!(crate::stats::NN_REFRESH_NS, (t1 - t0).as_nanos());
+        crate::stat!(crate::stats::NN_HEAD_NS, t1.elapsed().as_nanos());
+        Some(((logit * net.scale) as i32).clamp(-30000, 30000))
+    }
+
+    /// Handcrafted evaluation (side to move).
+    pub fn evaluate_hand(&mut self) -> i32 {
+        #[cfg(feature = "stats")]
+        let t0 = Instant::now();
         let b = &self.board;
         let me = b.side as usize;
         let op = 1 - me;
@@ -378,10 +608,15 @@ impl Searcher {
         if b.rules.captures {
             let p = &self.params;
             s += p.cap_w[b.captures[me].min(5) as usize] - p.cap_w[b.captures[op].min(5) as usize];
+            #[cfg(feature = "stats")]
+            let tc = Instant::now();
             let (mc, oc) = self.count_capture_moves();
+            crate::stat!(crate::stats::CAPCOUNT_NS, tc.elapsed().as_nanos());
             s += mc * p.cap_threat[b.captures[me].min(5) as usize] * 3 / 2;
             s -= oc * p.cap_threat[b.captures[op].min(5) as usize];
         }
+        crate::stat!(crate::stats::EVAL_HAND, 1);
+        crate::stat!(crate::stats::HAND_NS, t0.elapsed().as_nanos());
         s
     }
 
@@ -454,7 +689,20 @@ impl Searcher {
         } else if self.killers[ply][1] == c {
             s += 200;
         }
-        s + (self.history[me][ci] >> 6).min(250)
+        let hist = if self.params.hmal {
+            (self.history[me][ci] >> 6).clamp(-250, 250)
+        } else {
+            (self.history[me][ci] >> 6).min(250)
+        };
+        s + hist
+    }
+
+    #[inline]
+    fn update_history(&mut self, me: usize, m: Pos, bonus: i32) {
+        const HIST_MAX: i32 = 16384;
+        let h = &mut self.history[me][m as usize];
+        let b = bonus.clamp(-HIST_MAX, HIST_MAX);
+        *h += b - (*h * b.abs()) / HIST_MAX;
     }
 
     fn gen_moves(&mut self, ply: usize, tt_move: Pos, out: &mut Vec<(Pos, i32)>) -> Gen {
@@ -565,7 +813,7 @@ impl Searcher {
             }
         }
         out.sort_unstable_by(|a, b| b.1.cmp(&a.1));
-        let w = self.params.width[ply.min(self.params.width.len() - 1)];
+        let w = self.params.width[ply.min(self.params.width.len() - 1)].max(self.params.wmin);
         let cap = match kind {
             Gen::Normal => w,
             Gen::Defend3 => w.max(12),
@@ -591,6 +839,58 @@ impl Searcher {
         kind
     }
 
+    /// For the static-evaluation pruning (`rfp`): no five on the board or
+    /// threatened by either side, no open-three (four-making) threat by the
+    /// opponent and no capture win available to either side.
+    fn quiet_node(&self) -> bool {
+        let b = &self.board;
+        let me = b.side;
+        let (meu, opu) = (me as usize, 1 - me as usize);
+        if b.pending != 0 || b.p4count[meu][P4_FIVE as usize] > 0 || b.p4count[opu][P4_FIVE as usize] > 0 {
+            return false;
+        }
+        if b.p4count[opu][P4_F4 as usize] + b.p4count[opu][P4_B4_F3 as usize] > 0 {
+            return false;
+        }
+        if b.rules.captures {
+            let mut caps = Vec::new();
+            for p in [me, 1 - me] {
+                if b.captures[p as usize] >= 4 {
+                    b.capture_moves(p, &mut caps);
+                    if !caps.is_empty() {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// For `ttfirst`: the kind `gen_moves` will return when it can be told
+    /// without scanning captures and the hash move `m` is sure to be among its
+    /// moves (`Normal`, or `Defend3` when `m` is a four cell of either side);
+    /// None for forced positions or a move that is not a candidate.
+    fn ttfirst_kind(&self, m: Pos) -> Option<Gen> {
+        let b = &self.board;
+        let me = b.side;
+        let (meu, opu) = (me as usize, 1 - me as usize);
+        if b.pending != 0 || b.p4count[meu][P4_FIVE as usize] > 0 || b.p4count[opu][P4_FIVE as usize] > 0 {
+            return None;
+        }
+        // A capture could win outright (Gen::Win).
+        if b.rules.captures && b.captures[meu] >= 4 {
+            return None;
+        }
+        if !b.is_legal(m, me) {
+            return None;
+        }
+        let mi = m as usize;
+        if b.p4count[opu][P4_F4 as usize] + b.p4count[opu][P4_B4_F3 as usize] > 0 {
+            return (b.four_set[opu].get(mi) || b.four_set[meu].get(mi)).then_some(Gen::Defend3);
+        }
+        (b.near[mi] > 0 || (b.rules.pro > 0 && b.ply() == 2)).then_some(Gen::Normal)
+    }
+
     // ---------------------------------------------------------------- transposition table
 
     #[inline]
@@ -607,7 +907,19 @@ impl Searcher {
         } else {
             score
         };
-        self.tt.store(TTEntry { key, score: s, mv, depth: depth.clamp(-1, 127) as i8, flag });
+        self.tt.store(TTEntry { key, score: s, mv, depth: depth.clamp(-1, 127) as i8, flag, eval: EVAL_NONE });
+    }
+
+    #[inline]
+    fn tt_store_q(&mut self, key: u64, score: i32, flag: u8, ply: usize) {
+        let s = if score > MATE_BOUND {
+            score + ply as i32
+        } else if score < -MATE_BOUND {
+            score - ply as i32
+        } else {
+            score
+        };
+        self.tt.store_q(TTEntry { key, score: s, mv: NO_POS, depth: -1, flag, eval: EVAL_NONE });
     }
 
     #[inline]
@@ -627,7 +939,8 @@ impl Searcher {
     fn check_time(&mut self) {
         self.tick += 1;
         if self.tick & 255 == 0
-            && (Instant::now() >= self.deadline
+            && ((self.params.nodes > 0 && self.nodes >= self.params.nodes)
+                || Instant::now() >= self.deadline
                 || self.abort.load(Ordering::Relaxed)
                 || (self.is_helper && self.stop_helpers.load(Ordering::Relaxed)))
         {
@@ -643,8 +956,9 @@ impl Searcher {
         }
     }
 
-    fn negamax(&mut self, depth: i32, mut alpha: i32, beta: i32, ply: usize) -> i32 {
+    fn negamax(&mut self, mut depth: i32, mut alpha: i32, beta: i32, ply: usize) -> i32 {
         self.nodes += 1;
+        crate::stat!(crate::stats::NEG_NODES, 1);
         self.check_time();
         if self.stop {
             return 0;
@@ -662,15 +976,21 @@ impl Searcher {
 
         let key = self.board.hash;
         let mut tt_move = NO_POS;
+        let mut tt_eval = EVAL_NONE;
+        let mut tt_hit: Option<TTEntry> = None;
         if let Some(e) = self.tt_probe(key) {
-            tt_move = e.mv;
-            if ply > 0 && e.depth as i32 >= depth {
-                let s = Self::from_tt(e.score, ply);
-                match e.flag {
-                    EXACT => return s,
-                    LOWER if s >= beta => return s,
-                    UPPER if s <= alpha => return s,
-                    _ => {}
+            tt_hit = Some(e);
+            tt_eval = e.eval;
+            if e.flag != EVAL_ONLY {
+                tt_move = e.mv;
+                if ply > 0 && e.depth as i32 >= depth {
+                    let s = Self::from_tt(e.score, ply);
+                    match e.flag {
+                        EXACT => return s,
+                        LOWER if s >= beta => return s,
+                        UPPER if s <= alpha => return s,
+                        _ => {}
+                    }
                 }
             }
         }
@@ -679,26 +999,166 @@ impl Searcher {
             return self.qsearch(alpha, beta, ply, 0);
         }
 
+        let me = self.board.side;
+        let orig_alpha = alpha;
+        let pv = beta - orig_alpha > 1;
+
+        // Static-evaluation pruning (`rfp`, `razor`, `fp`) and improving trend (`impr`).
+        let (rfp, razor, fp) = (self.params.rfp, self.params.razor, self.params.fp);
+        let do_rfp = rfp > 0 && depth <= self.params.rfp_depth;
+        let do_razor = razor > 0 && depth <= 2;
+        let do_fp = fp > 0 && depth <= 2;
+        let non_pv_prunable = ply > 0 && !pv && beta.abs() < MATE_BOUND;
+        let mut fp_prune = false;
+        let mut not_improving = false;
+        if ((do_rfp || do_razor || do_fp) && non_pv_prunable) || self.params.impr {
+            if self.quiet_node() {
+                let raw_eval = self.eval_cached(key, tt_eval);
+                let mut eval = raw_eval;
+                if self.params.tteval {
+                    if let Some(e) = tt_hit {
+                        if e.flag != EVAL_ONLY {
+                            let ts = Self::from_tt(e.score, ply);
+                            if ts.abs() < MATE_BOUND
+                                && (e.flag == EXACT
+                                    || (e.flag == LOWER && ts > eval)
+                                    || (e.flag == UPPER && ts < eval))
+                            {
+                                eval = ts;
+                            }
+                        }
+                    }
+                }
+                let mut improving = false;
+                if self.params.impr {
+                    self.static_evals[ply] = raw_eval;
+                    if ply >= 2 && self.static_evals[ply - 2] != EVAL_NONE_I32 {
+                        improving = raw_eval > self.static_evals[ply - 2];
+                        not_improving = !improving;
+                    }
+                }
+                if non_pv_prunable {
+                    if do_rfp {
+                        let margin = rfp * depth - if improving { rfp / 2 } else { 0 };
+                        if eval - margin >= beta {
+                            return eval;
+                        }
+                    }
+                    let b = &self.board;
+                    let attack =
+                        b.p4count[me as usize][P4_F4 as usize] + b.p4count[me as usize][P4_B4_F3 as usize] > 0;
+                    if do_razor && !attack && eval + razor * depth < alpha {
+                        let v = self.qsearch(alpha, beta, ply, 0);
+                        if v <= alpha || self.stop {
+                            return v;
+                        }
+                    }
+                    if do_fp && eval + fp * depth <= alpha {
+                        fp_prune = true;
+                    }
+                }
+            } else if self.params.impr {
+                self.static_evals[ply] = EVAL_NONE_I32;
+            }
+        }
+
+        // Internal iterative reduction (`iir`): reduce depth when no hash move is available.
+        if self.params.iir > 0 && ply > 0 && depth >= self.params.iir && tt_move == NO_POS {
+            depth -= 1;
+        }
+
+        // Hash move first (`ttfirst`): on a fail high, no move generation.
+        let mut pre: Option<(Pos, i32)> = None;
+        if self.params.ttfirst && ply > 0 && tt_move != NO_POS {
+            if let Some(kind) = self.ttfirst_kind(tt_move) {
+                let m = tt_move;
+                let st = self.board.make(m);
+                crate::stat!(crate::stats::SEARCHED_MOVES, 1);
+                let score = match Self::status_score(st, me, ply + 1) {
+                    Some(s) => s,
+                    None => -self.negamax(depth - 1, -beta, -alpha, ply + 1),
+                };
+                self.board.unmake();
+                if self.stop {
+                    return -INF + 1;
+                }
+                if score >= beta {
+                    crate::stat!(crate::stats::CUTS, 1);
+                    crate::stat!(crate::stats::CUT_FIRST, 1);
+                    crate::stat!(crate::stats::CUT_SHALLOW, (depth <= 2) as u64);
+                    if kind == Gen::Normal {
+                        let k = &mut self.killers[ply];
+                        if k[0] != m {
+                            k[1] = k[0];
+                            k[0] = m;
+                        }
+                    }
+                    if self.params.hmal {
+                        self.update_history(me as usize, m, depth * depth * 16);
+                    } else {
+                        let h = &mut self.history[me as usize][m as usize];
+                        *h = (*h + depth * depth * 16).min(1 << 20);
+                    }
+                    self.tt_store(key, depth, score, LOWER, m, ply);
+                    return score;
+                }
+                pre = Some((m, score));
+            }
+        }
+
         let mut moves = std::mem::take(&mut self.move_bufs[ply]);
         let kind = self.gen_moves(ply, tt_move, &mut moves);
+        crate::stat!(crate::stats::GEN_NODES, 1);
+        crate::stat!(crate::stats::GEN_MOVES, moves.len());
         if moves.is_empty() {
             self.move_bufs[ply] = moves;
+            if let Some((m, s)) = pre {
+                self.tt_store(key, depth, s, if s > orig_alpha { EXACT } else { UPPER }, m, ply);
+                return s;
+            }
             return match kind {
                 // cannot block / break: lost
                 Gen::Defend4 | Gen::Break => -(MATE - ply as i32 - 2),
                 _ => self.evaluate(),
             };
         }
-        let me = self.board.side;
         let extend = matches!(kind, Gen::Defend4 | Gen::Break) && moves.len() <= 2 && ply < 40;
         let new_depth = if extend { depth } else { depth - 1 };
 
-        let orig_alpha = alpha;
         let mut best = -INF;
         let mut best_move = moves[0].0;
+        let mut searched = 0usize;
+        if let Some((m, s)) = pre {
+            best = s;
+            best_move = m;
+            alpha = alpha.max(s);
+            searched = 1;
+        }
+        let lmp_limit = if self.params.lmp > 0
+            && ply > 0
+            && !pv
+            && kind == Gen::Normal
+            && depth <= self.params.lmp_depth
+        {
+            let base = self.params.lmp + depth as usize;
+            if not_improving { ((base * 2 + 1) / 3).max(2) } else { base }
+        } else {
+            0
+        };
+        let do_move_fp = fp_prune && kind == Gen::Normal;
         for i in 0..moves.len() {
             let (m, ord) = moves[i];
+            if pre.is_some_and(|p| p.0 == m) {
+                continue;
+            }
+            if ord < 600 && best > -MATE_BOUND {
+                if (lmp_limit > 0 && searched >= lmp_limit) || (do_move_fp && searched > 0) {
+                    break;
+                }
+            }
+            searched += 1;
             let st = self.board.make(m);
+            crate::stat!(crate::stats::SEARCHED_MOVES, 1);
             let score = if let Some(s) = Self::status_score(st, me, ply + 1) {
                 s
             } else if i == 0 {
@@ -711,8 +1171,33 @@ impl Searcher {
                 } else {
                     ord
                 };
-                if self.params.lmr && kind == Gen::Normal && depth >= 3 && i >= 3 && ord < 600 {
-                    r = if i >= 8 { 2 } else { 1 };
+                if self.params.lmr && kind == Gen::Normal && ord < 600 {
+                    if self.params.lmr2 > 0 {
+                        if depth >= 2 && i >= 1 + usize::from(ply == 0) {
+                            let mut red = (0.35 + (self.params.lmr2 as f32 / 100.0) * 0.60 * lmr_log(depth, i)) as i32;
+                            if pv {
+                                red -= 1;
+                            } else if not_improving && red >= 1 {
+                                red += 1;
+                            }
+                            if self.killers[ply][0] == m || self.killers[ply][1] == m {
+                                red -= 1;
+                            }
+                            if ord >= 300 {
+                                red -= 1;
+                            } else if ord < 40 {
+                                red += 1;
+                            }
+                            if self.params.hmal {
+                                red -= self.history[me as usize][m as usize] / 6000;
+                            } else if self.history[me as usize][m as usize] >= 8192 {
+                                red -= 1;
+                            }
+                            r = red.clamp(0, (new_depth - 1).max(0));
+                        }
+                    } else if depth >= 3 && i >= 3 {
+                        r = if i >= 8 { 2 } else { 1 };
+                    }
                 }
                 let mut s = -self.negamax(new_depth - r, -alpha - 1, -alpha, ply + 1);
                 if s > alpha && r > 0 {
@@ -739,6 +1224,10 @@ impl Searcher {
                 if score > alpha {
                     alpha = score;
                     if alpha >= beta {
+                        crate::stat!(crate::stats::CUTS, 1);
+                        crate::stat!(crate::stats::CUT_FIRST, (i == 0) as u64);
+                        crate::stat!(crate::stats::CUT_IDX, i);
+                        crate::stat!(crate::stats::CUT_SHALLOW, (depth <= 2) as u64);
                         if kind == Gen::Normal {
                             let k = &mut self.killers[ply];
                             if k[0] != m {
@@ -746,8 +1235,20 @@ impl Searcher {
                                 k[0] = m;
                             }
                         }
-                        let h = &mut self.history[me as usize][m as usize];
-                        *h = (*h + depth * depth * 16).min(1 << 20);
+                        if self.params.hmal {
+                            let bonus = depth * depth * 16;
+                            self.update_history(me as usize, m, bonus);
+                            if kind == Gen::Normal {
+                                for &(pm, pord) in &moves[..i] {
+                                    if pord < 600 {
+                                        self.update_history(me as usize, pm, -bonus);
+                                    }
+                                }
+                            }
+                        } else {
+                            let h = &mut self.history[me as usize][m as usize];
+                            *h = (*h + depth * depth * 16).min(1 << 20);
+                        }
                         break;
                     }
                 }
@@ -768,10 +1269,53 @@ impl Searcher {
         best
     }
 
+    /// Threat quiescence, with the transposition table when `qtt` is on.
+    fn qsearch(&mut self, alpha: i32, beta: i32, ply: usize, qd: usize) -> i32 {
+        if !self.params.qtt && !self.params.tteval {
+            return self.qsearch_body(alpha, beta, ply, qd, EVAL_NONE);
+        }
+        let key = self.board.hash;
+        let mut tt_eval = EVAL_NONE;
+        if let Some(e) = self.tt_probe(key) {
+            tt_eval = e.eval;
+            if self.params.qtt && e.flag != EVAL_ONLY {
+                let s = Self::from_tt(e.score, ply);
+                let cut = match e.flag {
+                    EXACT => true,
+                    LOWER => s >= beta,
+                    UPPER => s <= alpha,
+                    _ => false,
+                };
+                if cut {
+                    self.nodes += 1;
+                    crate::stat!(crate::stats::Q_NODES, 1);
+                    return s;
+                }
+            }
+        }
+        let v = self.qsearch_body(alpha, beta, ply, qd, tt_eval);
+        if self.params.qtt && !self.stop {
+            let flag = if v >= beta {
+                LOWER
+            } else if v > alpha {
+                EXACT
+            } else {
+                UPPER
+            };
+            self.tt_store_q(key, v, flag, ply);
+        }
+        v
+    }
+
     /// Threat quiescence: resolve immediate wins and forced defences against fours
     /// so that the static evaluation is only applied to "quiet" positions.
-    fn qsearch(&mut self, mut alpha: i32, beta: i32, ply: usize, qd: usize) -> i32 {
+    fn qsearch_body(&mut self, mut alpha: i32, beta: i32, ply: usize, qd: usize, tt_eval: i16) -> i32 {
         self.nodes += 1;
+        crate::stat!(crate::stats::Q_NODES, 1);
+        #[cfg(feature = "stats")]
+        if self.tt_probe(self.board.hash).is_some() {
+            crate::stat!(crate::stats::Q_TT, 1);
+        }
         self.check_time();
         if self.stop {
             return 0;
@@ -889,7 +1433,18 @@ impl Searcher {
             return best;
         }
 
-        let mut stand = self.evaluate();
+        let mut stand = self.eval_cached(self.board.hash, tt_eval);
+        crate::stat!(crate::stats::STAND, 1);
+        #[cfg(feature = "stats")]
+        {
+            if crate::stats::cache_hit(self.board.hash) {
+                crate::stat!(crate::stats::STAND_CACHE, 1);
+            }
+            if self.board.nn.is_some() && self.board.hash & 7 == 0 {
+                let h = self.evaluate_hand();
+                crate::stats::sample([stand, h, alpha, beta, qd as i32]);
+            }
+        }
         // An open four (or double four) next move wins unless the opponent can
         // break it by capture. The learned evaluation was trained on these
         // positions with their real outcome, so it gets no extra bonus.
@@ -976,6 +1531,7 @@ impl Searcher {
     /// Search the current position and return the best move.
     pub fn search(&mut self, mut on_iter: impl FnMut(&IterInfo)) -> SearchResult {
         self.start = Instant::now();
+        self.tt.new_search();
         // Until min_depth is complete the search may run to the hard limit;
         // main_run moves the deadline back to time_ms once it is.
         self.deadline = self.start + Duration::from_millis(self.params.time_ms.max(self.params.hard_ms));
@@ -1075,6 +1631,7 @@ impl Searcher {
         self.nodes = 0;
         self.seldepth = 0;
         self.killers = [[NO_POS; 2]; MAX_PLY];
+        self.static_evals = [EVAL_NONE_I32; MAX_PLY];
         for h in self.history.iter_mut() {
             for v in h.iter_mut() {
                 *v /= 4;

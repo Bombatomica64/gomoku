@@ -349,7 +349,8 @@ pub fn arena(a_spec: &str, b_spec: &str, pairs: usize, time_ms: u64, jobs: usize
     }
     let tasks: Vec<(usize, bool)> = (0..pairs).flat_map(|i| [(i, true), (i, false)]).collect();
     let next = Arc::new(AtomicUsize::new(0));
-    let results = Arc::new(Mutex::new((0.0f64, 0usize, 0usize, 0usize, Vec::<u64>::new(), Vec::<i32>::new())));
+    // (A points, A wins, B wins, draws, per-move stats of A, per-move stats of B)
+    let results = Arc::new(Mutex::new((0.0f64, 0usize, 0usize, 0usize, MoveStats::default(), MoveStats::default())));
     // A's points per opening (both colours), for the paired error estimate.
     let pair_pts = Arc::new(Mutex::new(vec![(0.0f64, 0u8); pairs]));
     let openings = Arc::new(openings);
@@ -372,18 +373,18 @@ pub fn arena(a_spec: &str, b_spec: &str, pairs: usize, time_ms: u64, jobs: usize
                 let mut sa = Searcher::new(b.clone(), pa.clone());
                 let mut sb = Searcher::new(b.clone(), pb.clone());
                 let a_color = if a_black { BLACK } else { WHITE };
-                let mut a_times = Vec::new();
-                let mut a_depths = Vec::new();
+                let (mut a_stats, mut b_stats) = (MoveStats::default(), MoveStats::default());
                 let status = loop {
                     let res = if b.side == a_color {
                         sa.set_board(&b);
                         let r = sa.search(|_| {});
-                        a_times.push(r.time_ms);
-                        a_depths.push(if r.forced { -1 - r.depth } else { r.depth });
+                        a_stats.push(&r);
                         r
                     } else {
                         sb.set_board(&b);
-                        sb.search(|_| {})
+                        let r = sb.search(|_| {});
+                        b_stats.push(&r);
+                        r
                     };
                     if res.best == NO_POS || !b.is_legal(res.best, b.side) {
                         break Status::Win(1 - b.side, WinKind::Five);
@@ -417,8 +418,8 @@ pub fn arena(a_spec: &str, b_spec: &str, pairs: usize, time_ms: u64, jobs: usize
                 } else {
                     g.3 += 1
                 }
-                g.4.extend(a_times);
-                g.5.extend(a_depths);
+                g.4.extend(a_stats);
+                g.5.extend(b_stats);
                 println!(
                     "opening {:3} A={} {:16} moves {:3} caps {:?} | running A {}-{}-{}",
                     oi,
@@ -450,20 +451,81 @@ pub fn arena(a_spec: &str, b_spec: &str, pairs: usize, time_ms: u64, jobs: usize
     let var = full.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (m - 1.0).max(1.0);
     let se = (var / m.max(1.0)).sqrt();
     let elo_err = 400.0 / std::f64::consts::LN_10 * se / (score * (1.0 - score)).max(1e-6) * 1.96;
-    let avg_t = g.4.iter().sum::<u64>() as f64 / g.4.len().max(1) as f64;
-    let max_t = g.4.iter().max().copied().unwrap_or(0);
-    // Depth over searched moves; forced moves (stored as -1 - depth) are counted apart.
-    let searched: Vec<i32> = g.5.iter().copied().filter(|&d| d >= 0).collect();
-    let forced_d: Vec<i32> = g.5.iter().filter(|&&d| d < 0).map(|&d| -1 - d).collect();
-    let forced = format!("{}, {} at depth >= 10", forced_d.len(), forced_d.iter().filter(|&&d| d >= 10).count());
-    let avg_d = searched.iter().sum::<i32>() as f64 / searched.len().max(1) as f64;
-    let ge10 = searched.iter().filter(|&&d| d >= 10).count() as f64 / searched.len().max(1) as f64 * 100.0;
-    let mut hist = [0usize; 12];
-    for &d in &searched {
-        hist[(d as usize).min(11)] += 1;
-    }
     println!(
-        "\nRESULT A {} - B {} - D {}  score {:.1}%  elo {:+.0} ±{:.0}  | A avg time {:.0}ms max {}ms avg depth {:.1} depth>=10 {:.0}% (forced moves apart: {}; depth histogram {:?})",
-        g.1, g.2, g.3, score * 100.0, elo, elo_err, avg_t, max_t, avg_d, ge10, forced, hist
+        "\nRESULT A {} - B {} - D {}  score {:.1}%  elo {:+.0} ±{:.0}  | A {}",
+        g.1, g.2, g.3, score * 100.0, elo, elo_err, g.4.summary()
     );
+    println!("TIMING A {}", g.4.timing());
+    println!("TIMING B {}", g.5.timing());
+    #[cfg(feature = "stats")]
+    crate::stats::report();
+}
+
+/// Per-move search statistics of one arena side.
+#[derive(Default)]
+struct MoveStats {
+    times: Vec<u64>,
+    /// Depth of each move; forced moves (one legal reply) are stored as `-1 - depth`.
+    depths: Vec<i32>,
+    nodes: Vec<u64>,
+}
+
+impl MoveStats {
+    fn push(&mut self, r: &crate::search::SearchResult) {
+        self.times.push(r.time_ms);
+        self.depths.push(if r.forced { -1 - r.depth } else { r.depth });
+        self.nodes.push(r.nodes);
+    }
+
+    fn extend(&mut self, o: MoveStats) {
+        self.times.extend(o.times);
+        self.depths.extend(o.depths);
+        self.nodes.extend(o.nodes);
+    }
+
+    /// Depth summary over searched (not forced) moves.
+    fn summary(&self) -> String {
+        let searched: Vec<i32> = self.depths.iter().copied().filter(|&d| d >= 0).collect();
+        let forced_d: Vec<i32> = self.depths.iter().filter(|&&d| d < 0).map(|&d| -1 - d).collect();
+        let avg_d = searched.iter().sum::<i32>() as f64 / searched.len().max(1) as f64;
+        let ge10 = searched.iter().filter(|&&d| d >= 10).count() as f64 / searched.len().max(1) as f64 * 100.0;
+        let mut hist = [0usize; 12];
+        for &d in &searched {
+            hist[(d as usize).min(11)] += 1;
+        }
+        format!(
+            "avg time {:.0}ms avg depth {:.1} depth>=10 {:.1}% (forced moves apart: {}, {} at depth >= 10; depth histogram {:?})",
+            self.times.iter().sum::<u64>() as f64 / self.times.len().max(1) as f64,
+            avg_d,
+            ge10,
+            forced_d.len(),
+            forced_d.iter().filter(|&&d| d >= 10).count(),
+            hist
+        )
+    }
+
+    /// Move-time percentiles, share of moves over 500 ms, depth >= 10 share and nodes/s.
+    fn timing(&self) -> String {
+        let mut t = self.times.clone();
+        t.sort_unstable();
+        let n = t.len().max(1);
+        let pct = |q: f64| t.get(((q * n as f64).ceil() as usize).saturating_sub(1).min(n - 1)).copied().unwrap_or(0);
+        let over = t.iter().filter(|&&x| x > 500).count() as f64 / n as f64 * 100.0;
+        let all_ms = t.iter().sum::<u64>();
+        let searched: Vec<i32> = self.depths.iter().copied().filter(|&d| d >= 0).collect();
+        let ge10 = searched.iter().filter(|&&d| d >= 10).count() as f64 / searched.len().max(1) as f64 * 100.0;
+        format!(
+            "moves {} avg {:.0}ms p50 {}ms p90 {}ms p99 {}ms max {}ms >500ms {:.2}% depth>=10 {:.1}% avg nodes {:.0} {:.0} kn/s",
+            t.len(),
+            all_ms as f64 / n as f64,
+            pct(0.50),
+            pct(0.90),
+            pct(0.99),
+            t.last().copied().unwrap_or(0),
+            over,
+            ge10,
+            self.nodes.iter().sum::<u64>() as f64 / n as f64,
+            self.nodes.iter().sum::<u64>() as f64 / all_ms.max(1) as f64
+        )
+    }
 }
