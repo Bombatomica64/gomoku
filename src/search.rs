@@ -46,6 +46,10 @@ pub struct Params {
     /// `time_ms`, the search may continue up to here to finish it. Once
     /// `min_depth` is done, `time_ms` applies again.
     pub hard_ms: u64,
+    /// Node budget per move (0 = off): the search stops once the main thread
+    /// has searched this many nodes. With `threads=1` and a long `time`, it
+    /// gives fixed-node games that compare evaluations independently of speed.
+    pub nodes: u64,
     /// Use the learned evaluation (`nn.rs`) when a network is loaded.
     pub nn: bool,
     /// Root move-ordering bonus per unit of transformer policy probability
@@ -89,6 +93,7 @@ impl Default for Params {
             id_cut: 42,
             min_depth: 10,
             hard_ms: 1000,
+            nodes: 0,
             nn: false,
             tf: 0,
             tf_alt: false,
@@ -137,6 +142,7 @@ impl Params {
                 ("id_cut", None) => self.id_cut = v.clamp(1, 100) as u64,
                 ("min_depth", None) => self.min_depth = v as i32,
                 ("hard", None) => self.hard_ms = v.max(0) as u64,
+                ("nodes", None) => self.nodes = v.max(0) as u64,
                 ("nn", None) => self.nn = v != 0,
                 ("tf", None) => self.tf = v.max(0) as i32,
                 ("tfalt", None) => self.tf_alt = v != 0,
@@ -364,13 +370,34 @@ impl Searcher {
     /// Static evaluation from the point of view of the side to move.
     pub fn evaluate(&mut self) -> i32 {
         if self.board.nn.is_some() {
-            let me = self.board.side as usize;
-            if let (Some(pool), Some(net)) = (self.board.nn_pool(me), crate::nn::net()) {
-                let b = &self.board;
-                let logit = net.head(&pool, b.captures[me], b.captures[1 - me]);
-                return ((logit * net.scale) as i32).clamp(-30000, 30000);
+            if let Some(v) = self.evaluate_nn() {
+                return v;
             }
         }
+        self.evaluate_hand()
+    }
+
+    /// Learned evaluation (side to move), when a network is loaded.
+    fn evaluate_nn(&mut self) -> Option<i32> {
+        let me = self.board.side as usize;
+        #[cfg(feature = "stats")]
+        let t0 = Instant::now();
+        let pool = self.board.nn_pool(me)?;
+        let net = crate::nn::net()?;
+        #[cfg(feature = "stats")]
+        let t1 = Instant::now();
+        let b = &self.board;
+        let logit = net.head(&pool, b.captures[me], b.captures[1 - me]);
+        crate::stat!(crate::stats::EVAL_NN, 1);
+        crate::stat!(crate::stats::NN_REFRESH_NS, (t1 - t0).as_nanos());
+        crate::stat!(crate::stats::NN_HEAD_NS, t1.elapsed().as_nanos());
+        Some(((logit * net.scale) as i32).clamp(-30000, 30000))
+    }
+
+    /// Handcrafted evaluation (side to move).
+    pub fn evaluate_hand(&mut self) -> i32 {
+        #[cfg(feature = "stats")]
+        let t0 = Instant::now();
         let b = &self.board;
         let me = b.side as usize;
         let op = 1 - me;
@@ -378,10 +405,15 @@ impl Searcher {
         if b.rules.captures {
             let p = &self.params;
             s += p.cap_w[b.captures[me].min(5) as usize] - p.cap_w[b.captures[op].min(5) as usize];
+            #[cfg(feature = "stats")]
+            let tc = Instant::now();
             let (mc, oc) = self.count_capture_moves();
+            crate::stat!(crate::stats::CAPCOUNT_NS, tc.elapsed().as_nanos());
             s += mc * p.cap_threat[b.captures[me].min(5) as usize] * 3 / 2;
             s -= oc * p.cap_threat[b.captures[op].min(5) as usize];
         }
+        crate::stat!(crate::stats::EVAL_HAND, 1);
+        crate::stat!(crate::stats::HAND_NS, t0.elapsed().as_nanos());
         s
     }
 
@@ -627,7 +659,8 @@ impl Searcher {
     fn check_time(&mut self) {
         self.tick += 1;
         if self.tick & 255 == 0
-            && (Instant::now() >= self.deadline
+            && ((self.params.nodes > 0 && self.nodes >= self.params.nodes)
+                || Instant::now() >= self.deadline
                 || self.abort.load(Ordering::Relaxed)
                 || (self.is_helper && self.stop_helpers.load(Ordering::Relaxed)))
         {
@@ -645,6 +678,7 @@ impl Searcher {
 
     fn negamax(&mut self, depth: i32, mut alpha: i32, beta: i32, ply: usize) -> i32 {
         self.nodes += 1;
+        crate::stat!(crate::stats::NEG_NODES, 1);
         self.check_time();
         if self.stop {
             return 0;
@@ -681,6 +715,8 @@ impl Searcher {
 
         let mut moves = std::mem::take(&mut self.move_bufs[ply]);
         let kind = self.gen_moves(ply, tt_move, &mut moves);
+        crate::stat!(crate::stats::GEN_NODES, 1);
+        crate::stat!(crate::stats::GEN_MOVES, moves.len());
         if moves.is_empty() {
             self.move_bufs[ply] = moves;
             return match kind {
@@ -699,6 +735,7 @@ impl Searcher {
         for i in 0..moves.len() {
             let (m, ord) = moves[i];
             let st = self.board.make(m);
+            crate::stat!(crate::stats::SEARCHED_MOVES, 1);
             let score = if let Some(s) = Self::status_score(st, me, ply + 1) {
                 s
             } else if i == 0 {
@@ -739,6 +776,10 @@ impl Searcher {
                 if score > alpha {
                     alpha = score;
                     if alpha >= beta {
+                        crate::stat!(crate::stats::CUTS, 1);
+                        crate::stat!(crate::stats::CUT_FIRST, (i == 0) as u64);
+                        crate::stat!(crate::stats::CUT_IDX, i);
+                        crate::stat!(crate::stats::CUT_SHALLOW, (depth <= 2) as u64);
                         if kind == Gen::Normal {
                             let k = &mut self.killers[ply];
                             if k[0] != m {
@@ -772,6 +813,11 @@ impl Searcher {
     /// so that the static evaluation is only applied to "quiet" positions.
     fn qsearch(&mut self, mut alpha: i32, beta: i32, ply: usize, qd: usize) -> i32 {
         self.nodes += 1;
+        crate::stat!(crate::stats::Q_NODES, 1);
+        #[cfg(feature = "stats")]
+        if self.tt_probe(self.board.hash).is_some() {
+            crate::stat!(crate::stats::Q_TT, 1);
+        }
         self.check_time();
         if self.stop {
             return 0;
@@ -890,6 +936,17 @@ impl Searcher {
         }
 
         let mut stand = self.evaluate();
+        crate::stat!(crate::stats::STAND, 1);
+        #[cfg(feature = "stats")]
+        {
+            if crate::stats::cache_hit(self.board.hash) {
+                crate::stat!(crate::stats::STAND_CACHE, 1);
+            }
+            if self.board.nn.is_some() && self.board.hash & 7 == 0 {
+                let h = self.evaluate_hand();
+                crate::stats::sample([stand, h, alpha, beta, qd as i32]);
+            }
+        }
         // An open four (or double four) next move wins unless the opponent can
         // break it by capture. The learned evaluation was trained on these
         // positions with their real outcome, so it gets no extra bonus.

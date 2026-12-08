@@ -392,6 +392,9 @@ pub struct Acc {
     pool: [[i32; D]; 2],
     /// Cells to recompute, per perspective.
     dirty: [CellSet; 2],
+    /// Content and line keys each cell vector was last computed from (profiling).
+    #[cfg(feature = "stats")]
+    last: [Vec<(u8, [u16; 4])>; 2],
 }
 
 impl Acc {
@@ -400,6 +403,8 @@ impl Acc {
             g: [vec![Line([0; D]); size], vec![Line([0; D]); size]],
             pool: [[0; D]; 2],
             dirty: [CellSet::new(size), CellSet::new(size)],
+            #[cfg(feature = "stats")]
+            last: [vec![(255, [0; 4]); size], vec![(255, [0; 4]); size]],
         }
     }
 
@@ -434,6 +439,15 @@ impl Acc {
         let pool = &mut self.pool[p];
         let g = &mut self.g[p];
         while let Some(c) = self.dirty[p].pop() {
+            crate::stat!(crate::stats::DIRTY, 1);
+            #[cfg(feature = "stats")]
+            {
+                let now = (cells[c], keys[c]);
+                if self.last[p][c] == now {
+                    crate::stat!(crate::stats::DIRTY_SAME, 1);
+                }
+                self.last[p][c] = now;
+            }
             let mut v = net.cell_vector(p, cells[c], &keys[c]);
             for x in v.iter_mut() {
                 *x = crelu(*x);
