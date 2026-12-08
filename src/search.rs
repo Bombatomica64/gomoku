@@ -4,7 +4,7 @@
 
 use crate::board::*;
 use crate::pattern::*;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -71,6 +71,14 @@ pub struct Params {
     /// and the hash move are always kept.
     pub tf_keep: usize,
     pub tf_cut: u32,
+    // Rapfi-style search levers below are all off by default; with every one
+    // of them off the search is unchanged.
+    /// `qtt=1`: transposition table in the quiescence search. A quiescence
+    /// node probes the table and cuts on a stored bound (every entry is at
+    /// least as deep as quiescence), and stores its result at depth -1. Such a
+    /// store never replaces an entry of the same position with depth >= 0, nor
+    /// an entry of another position written by negamax in the current search.
+    pub qtt: bool,
 }
 
 impl Default for Params {
@@ -101,6 +109,7 @@ impl Default for Params {
             tf_temp: 100,
             tf_keep: 0,
             tf_cut: 0,
+            qtt: false,
         }
     }
 }
@@ -150,6 +159,7 @@ impl Params {
                 ("tft", None) => self.tf_temp = v.clamp(10, 1000) as u32,
                 ("tfkeep", None) => self.tf_keep = v.max(0) as usize,
                 ("tfcut", None) => self.tf_cut = v.clamp(0, 10000) as u32,
+                ("qtt", None) => self.qtt = v != 0,
                 _ => return Err(format!("unknown parameter {k}")),
             }
         }
@@ -169,9 +179,13 @@ struct TTEntry {
 /// Lock-free transposition table shared by all search threads. Each slot
 /// stores `key ^ data` and `data`; a torn write makes the XOR check fail, so
 /// readers never see a corrupted entry.
+///
+/// Data layout: score (bits 0-31), move (32-47), depth (48-55), flag (56-57)
+/// and the search generation (58-63), which only the quiescence store reads.
 pub struct Tt {
     slots: Vec<[AtomicU64; 2]>,
     mask: usize,
+    gen: AtomicU8,
 }
 
 impl Tt {
@@ -182,11 +196,11 @@ impl Tt {
             let mut v: Vec<[AtomicU64; 2]> = Vec::new();
             if v.try_reserve_exact(n).is_ok() {
                 v.resize_with(n, || [AtomicU64::new(0), AtomicU64::new(0)]);
-                return Tt { slots: v, mask: n - 1 };
+                return Tt { slots: v, mask: n - 1, gen: AtomicU8::new(0) };
             }
             if bits <= 10 {
                 let v = (0..1024).map(|_| [AtomicU64::new(0), AtomicU64::new(0)]).collect();
-                return Tt { slots: v, mask: 1023 };
+                return Tt { slots: v, mask: 1023, gen: AtomicU8::new(0) };
             }
             bits -= 1;
         }
@@ -199,9 +213,19 @@ impl Tt {
         }
     }
 
+    /// Start a new search generation (entries of older ones become replaceable
+    /// by quiescence stores).
+    fn new_search(&self) {
+        self.gen.store(self.gen.load(Ordering::Relaxed).wrapping_add(1) & 63, Ordering::Relaxed);
+    }
+
     #[inline]
-    fn pack(e: &TTEntry) -> u64 {
-        (e.score as u32 as u64) | ((e.mv as u64) << 32) | ((e.depth as u8 as u64) << 48) | ((e.flag as u64) << 56)
+    fn pack(&self, e: &TTEntry) -> u64 {
+        (e.score as u32 as u64)
+            | ((e.mv as u64) << 32)
+            | ((e.depth as u8 as u64) << 48)
+            | ((e.flag as u64) << 56)
+            | ((self.gen.load(Ordering::Relaxed) as u64) << 58)
     }
 
     #[inline]
@@ -229,7 +253,26 @@ impl Tt {
                 return;
             }
         }
-        let d = Self::pack(&e);
+        let d = self.pack(&e);
+        s[0].store(e.key ^ d, Ordering::Relaxed);
+        s[1].store(d, Ordering::Relaxed);
+    }
+
+    /// Store a quiescence result (depth < 0). It never replaces a negamax
+    /// entry (depth >= 0) of the same position, nor one of another position
+    /// written in the current search generation.
+    #[inline]
+    fn store_q(&self, e: TTEntry) {
+        let s = &self.slots[e.key as usize & self.mask];
+        let k = s[0].load(Ordering::Relaxed);
+        let d = s[1].load(Ordering::Relaxed);
+        if d != 0 && (d >> 48) as u8 as i8 >= 0 {
+            let same = k ^ d == e.key;
+            if same || (d >> 58) as u8 == self.gen.load(Ordering::Relaxed) {
+                return;
+            }
+        }
+        let d = self.pack(&e);
         s[0].store(e.key ^ d, Ordering::Relaxed);
         s[1].store(d, Ordering::Relaxed);
     }
@@ -643,6 +686,18 @@ impl Searcher {
     }
 
     #[inline]
+    fn tt_store_q(&mut self, key: u64, score: i32, flag: u8, ply: usize) {
+        let s = if score > MATE_BOUND {
+            score + ply as i32
+        } else if score < -MATE_BOUND {
+            score - ply as i32
+        } else {
+            score
+        };
+        self.tt.store_q(TTEntry { key, score: s, mv: NO_POS, depth: -1, flag });
+    }
+
+    #[inline]
     fn from_tt(score: i32, ply: usize) -> i32 {
         if score > MATE_BOUND {
             score - ply as i32
@@ -809,9 +864,43 @@ impl Searcher {
         best
     }
 
+    /// Threat quiescence, with the transposition table when `qtt` is on.
+    fn qsearch(&mut self, alpha: i32, beta: i32, ply: usize, qd: usize) -> i32 {
+        if !self.params.qtt {
+            return self.qsearch_body(alpha, beta, ply, qd);
+        }
+        let key = self.board.hash;
+        if let Some(e) = self.tt_probe(key) {
+            let s = Self::from_tt(e.score, ply);
+            let cut = match e.flag {
+                EXACT => true,
+                LOWER => s >= beta,
+                UPPER => s <= alpha,
+                _ => false,
+            };
+            if cut {
+                self.nodes += 1;
+                crate::stat!(crate::stats::Q_NODES, 1);
+                return s;
+            }
+        }
+        let v = self.qsearch_body(alpha, beta, ply, qd);
+        if !self.stop {
+            let flag = if v >= beta {
+                LOWER
+            } else if v > alpha {
+                EXACT
+            } else {
+                UPPER
+            };
+            self.tt_store_q(key, v, flag, ply);
+        }
+        v
+    }
+
     /// Threat quiescence: resolve immediate wins and forced defences against fours
     /// so that the static evaluation is only applied to "quiet" positions.
-    fn qsearch(&mut self, mut alpha: i32, beta: i32, ply: usize, qd: usize) -> i32 {
+    fn qsearch_body(&mut self, mut alpha: i32, beta: i32, ply: usize, qd: usize) -> i32 {
         self.nodes += 1;
         crate::stat!(crate::stats::Q_NODES, 1);
         #[cfg(feature = "stats")]
@@ -1033,6 +1122,7 @@ impl Searcher {
     /// Search the current position and return the best move.
     pub fn search(&mut self, mut on_iter: impl FnMut(&IterInfo)) -> SearchResult {
         self.start = Instant::now();
+        self.tt.new_search();
         // Until min_depth is complete the search may run to the hard limit;
         // main_run moves the deadline back to time_ms once it is.
         self.deadline = self.start + Duration::from_millis(self.params.time_ms.max(self.params.hard_ms));
