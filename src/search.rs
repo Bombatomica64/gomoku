@@ -98,6 +98,17 @@ pub struct Params {
     /// depth`, run the quiescence search and return its value if it fails low.
     /// 0 = off.
     pub razor: i32,
+    /// `lmp=K`: late move-count pruning. At a non-PV `Gen::Normal` node with
+    /// remaining depth <= `lmpd`, once at least `K + depth` moves have been
+    /// searched and a non-losing move exists (`best > -MATE_BOUND`), stop
+    /// searching quiet moves (`ord < 600`). 0 = off.
+    pub lmp: usize,
+    /// `lmpd=D`: maximum remaining depth for `lmp`.
+    pub lmp_depth: i32,
+    /// `wmin=W`: minimum move-generation beam width across all plies (0 = off,
+    /// use `width` as-is). Lets deeper plies stay wider when `lmp` / deeper LMR
+    /// prune by remaining depth instead of ply.
+    pub wmin: usize,
 }
 
 impl Default for Params {
@@ -133,6 +144,9 @@ impl Default for Params {
             rfp: 0,
             rfp_depth: 3,
             razor: 0,
+            lmp: 0,
+            lmp_depth: 4,
+            wmin: 0,
         }
     }
 }
@@ -187,6 +201,9 @@ impl Params {
                 ("rfp", None) => self.rfp = v.max(0) as i32,
                 ("rfpd", None) => self.rfp_depth = v.clamp(0, 20) as i32,
                 ("razor", None) => self.razor = v.max(0) as i32,
+                ("lmp", None) => self.lmp = v.max(0) as usize,
+                ("lmpd", None) => self.lmp_depth = v.clamp(0, 20) as i32,
+                ("wmin", None) => self.wmin = v.max(0) as usize,
                 _ => return Err(format!("unknown parameter {k}")),
             }
         }
@@ -667,7 +684,7 @@ impl Searcher {
             }
         }
         out.sort_unstable_by(|a, b| b.1.cmp(&a.1));
-        let w = self.params.width[ply.min(self.params.width.len() - 1)];
+        let w = self.params.width[ply.min(self.params.width.len() - 1)].max(self.params.wmin);
         let cap = match kind {
             Gen::Normal => w,
             Gen::Defend3 => w.max(12),
@@ -926,16 +943,32 @@ impl Searcher {
 
         let mut best = -INF;
         let mut best_move = moves[0].0;
+        let mut searched = 0usize;
         if let Some((m, s)) = pre {
             best = s;
             best_move = m;
             alpha = alpha.max(s);
+            searched = 1;
         }
+        let lmp_limit = if self.params.lmp > 0
+            && ply > 0
+            && beta - orig_alpha == 1
+            && kind == Gen::Normal
+            && depth <= self.params.lmp_depth
+        {
+            self.params.lmp + depth as usize
+        } else {
+            0
+        };
         for i in 0..moves.len() {
             let (m, ord) = moves[i];
             if pre.is_some_and(|p| p.0 == m) {
                 continue;
             }
+            if lmp_limit > 0 && searched >= lmp_limit && ord < 600 && best > -MATE_BOUND {
+                break;
+            }
+            searched += 1;
             let st = self.board.make(m);
             crate::stat!(crate::stats::SEARCHED_MOVES, 1);
             let score = if let Some(s) = Self::status_score(st, me, ply + 1) {
