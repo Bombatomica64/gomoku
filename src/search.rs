@@ -84,6 +84,14 @@ pub struct Params {
     /// positions whose generation is `Normal`, or `Defend3` when the hash move
     /// is one of the four cells (see `ttfirst_kind`).
     pub ttfirst: bool,
+    /// `rfp=M`: reverse futility pruning (static null move). At a non-PV node
+    /// with remaining depth <= `rfpd`, in a quiet position (`quiet_node`: no
+    /// five threat, open-three threat or capture win for either side), return
+    /// the static evaluation when it is >= `beta + M * depth`. Calls the
+    /// evaluation at those interior nodes, so pair it with `ecache`. 0 = off.
+    pub rfp: i32,
+    /// `rfpd=D`: maximum remaining depth for `rfp`.
+    pub rfp_depth: i32,
 }
 
 impl Default for Params {
@@ -116,6 +124,8 @@ impl Default for Params {
             tf_cut: 0,
             qtt: false,
             ttfirst: false,
+            rfp: 0,
+            rfp_depth: 3,
         }
     }
 }
@@ -167,6 +177,8 @@ impl Params {
                 ("tfcut", None) => self.tf_cut = v.clamp(0, 10000) as u32,
                 ("qtt", None) => self.qtt = v != 0,
                 ("ttfirst", None) => self.ttfirst = v != 0,
+                ("rfp", None) => self.rfp = v.max(0) as i32,
+                ("rfpd", None) => self.rfp_depth = v.clamp(0, 20) as i32,
                 _ => return Err(format!("unknown parameter {k}")),
             }
         }
@@ -673,6 +685,33 @@ impl Searcher {
         kind
     }
 
+    /// For the static-evaluation pruning (`rfp`): no five on the board or
+    /// threatened by either side, no open-three (four-making) threat by the
+    /// opponent and no capture win available to either side.
+    fn quiet_node(&self) -> bool {
+        let b = &self.board;
+        let me = b.side;
+        let (meu, opu) = (me as usize, 1 - me as usize);
+        if b.pending != 0 || b.p4count[meu][P4_FIVE as usize] > 0 || b.p4count[opu][P4_FIVE as usize] > 0 {
+            return false;
+        }
+        if b.p4count[opu][P4_F4 as usize] + b.p4count[opu][P4_B4_F3 as usize] > 0 {
+            return false;
+        }
+        if b.rules.captures {
+            let mut caps = Vec::new();
+            for p in [me, 1 - me] {
+                if b.captures[p as usize] >= 4 {
+                    b.capture_moves(p, &mut caps);
+                    if !caps.is_empty() {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
     /// For `ttfirst`: the kind `gen_moves` will return when it can be told
     /// without scanning captures and the hash move `m` is sure to be among its
     /// moves (`Normal`, or `Defend3` when `m` is a four cell of either side);
@@ -802,6 +841,22 @@ impl Searcher {
 
         let me = self.board.side;
         let orig_alpha = alpha;
+
+        // Reverse futility pruning (`rfp`) at non-PV nodes near the leaves.
+        let p = &self.params;
+        if p.rfp > 0
+            && ply > 0
+            && depth <= p.rfp_depth
+            && beta - alpha == 1
+            && beta.abs() < MATE_BOUND
+            && self.quiet_node()
+        {
+            let margin = p.rfp * depth;
+            let eval = self.evaluate();
+            if eval - margin >= beta {
+                return eval;
+            }
+        }
 
         // Hash move first (`ttfirst`): on a fail high, no move generation.
         let mut pre: Option<(Pos, i32)> = None;
