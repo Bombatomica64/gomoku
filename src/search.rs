@@ -79,6 +79,11 @@ pub struct Params {
     /// store never replaces an entry of the same position with depth >= 0, nor
     /// an entry of another position written by negamax in the current search.
     pub qtt: bool,
+    /// `ttfirst=1`: search the hash move before generating the other moves,
+    /// and skip `gen_moves` when it fails high. Only away from the root and in
+    /// positions whose generation is `Normal`, or `Defend3` when the hash move
+    /// is one of the four cells (see `ttfirst_kind`).
+    pub ttfirst: bool,
 }
 
 impl Default for Params {
@@ -110,6 +115,7 @@ impl Default for Params {
             tf_keep: 0,
             tf_cut: 0,
             qtt: false,
+            ttfirst: false,
         }
     }
 }
@@ -160,6 +166,7 @@ impl Params {
                 ("tfkeep", None) => self.tf_keep = v.max(0) as usize,
                 ("tfcut", None) => self.tf_cut = v.clamp(0, 10000) as u32,
                 ("qtt", None) => self.qtt = v != 0,
+                ("ttfirst", None) => self.ttfirst = v != 0,
                 _ => return Err(format!("unknown parameter {k}")),
             }
         }
@@ -666,6 +673,31 @@ impl Searcher {
         kind
     }
 
+    /// For `ttfirst`: the kind `gen_moves` will return when it can be told
+    /// without scanning captures and the hash move `m` is sure to be among its
+    /// moves (`Normal`, or `Defend3` when `m` is a four cell of either side);
+    /// None for forced positions or a move that is not a candidate.
+    fn ttfirst_kind(&self, m: Pos) -> Option<Gen> {
+        let b = &self.board;
+        let me = b.side;
+        let (meu, opu) = (me as usize, 1 - me as usize);
+        if b.pending != 0 || b.p4count[meu][P4_FIVE as usize] > 0 || b.p4count[opu][P4_FIVE as usize] > 0 {
+            return None;
+        }
+        // A capture could win outright (Gen::Win).
+        if b.rules.captures && b.captures[meu] >= 4 {
+            return None;
+        }
+        if !b.is_legal(m, me) {
+            return None;
+        }
+        let mi = m as usize;
+        if b.p4count[opu][P4_F4 as usize] + b.p4count[opu][P4_B4_F3 as usize] > 0 {
+            return (b.four_set[opu].get(mi) || b.four_set[meu].get(mi)).then_some(Gen::Defend3);
+        }
+        (b.near[mi] > 0 || (b.rules.pro > 0 && b.ply() == 2)).then_some(Gen::Normal)
+    }
+
     // ---------------------------------------------------------------- transposition table
 
     #[inline]
@@ -768,27 +800,75 @@ impl Searcher {
             return self.qsearch(alpha, beta, ply, 0);
         }
 
+        let me = self.board.side;
+        let orig_alpha = alpha;
+
+        // Hash move first (`ttfirst`): on a fail high, no move generation.
+        let mut pre: Option<(Pos, i32)> = None;
+        if self.params.ttfirst && ply > 0 && tt_move != NO_POS {
+            if let Some(kind) = self.ttfirst_kind(tt_move) {
+                let m = tt_move;
+                let st = self.board.make(m);
+                crate::stat!(crate::stats::SEARCHED_MOVES, 1);
+                let score = match Self::status_score(st, me, ply + 1) {
+                    Some(s) => s,
+                    None => -self.negamax(depth - 1, -beta, -alpha, ply + 1),
+                };
+                self.board.unmake();
+                if self.stop {
+                    return -INF + 1;
+                }
+                if score >= beta {
+                    crate::stat!(crate::stats::CUTS, 1);
+                    crate::stat!(crate::stats::CUT_FIRST, 1);
+                    crate::stat!(crate::stats::CUT_SHALLOW, (depth <= 2) as u64);
+                    if kind == Gen::Normal {
+                        let k = &mut self.killers[ply];
+                        if k[0] != m {
+                            k[1] = k[0];
+                            k[0] = m;
+                        }
+                    }
+                    let h = &mut self.history[me as usize][m as usize];
+                    *h = (*h + depth * depth * 16).min(1 << 20);
+                    self.tt_store(key, depth, score, LOWER, m, ply);
+                    return score;
+                }
+                pre = Some((m, score));
+            }
+        }
+
         let mut moves = std::mem::take(&mut self.move_bufs[ply]);
         let kind = self.gen_moves(ply, tt_move, &mut moves);
         crate::stat!(crate::stats::GEN_NODES, 1);
         crate::stat!(crate::stats::GEN_MOVES, moves.len());
         if moves.is_empty() {
             self.move_bufs[ply] = moves;
+            if let Some((m, s)) = pre {
+                self.tt_store(key, depth, s, if s > orig_alpha { EXACT } else { UPPER }, m, ply);
+                return s;
+            }
             return match kind {
                 // cannot block / break: lost
                 Gen::Defend4 | Gen::Break => -(MATE - ply as i32 - 2),
                 _ => self.evaluate(),
             };
         }
-        let me = self.board.side;
         let extend = matches!(kind, Gen::Defend4 | Gen::Break) && moves.len() <= 2 && ply < 40;
         let new_depth = if extend { depth } else { depth - 1 };
 
-        let orig_alpha = alpha;
         let mut best = -INF;
         let mut best_move = moves[0].0;
+        if let Some((m, s)) = pre {
+            best = s;
+            best_move = m;
+            alpha = alpha.max(s);
+        }
         for i in 0..moves.len() {
             let (m, ord) = moves[i];
+            if pre.is_some_and(|p| p.0 == m) {
+                continue;
+            }
             let st = self.board.make(m);
             crate::stat!(crate::stats::SEARCHED_MOVES, 1);
             let score = if let Some(s) = Self::status_score(st, me, ply + 1) {
