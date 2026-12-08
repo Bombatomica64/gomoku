@@ -92,6 +92,12 @@ pub struct Params {
     pub rfp: i32,
     /// `rfpd=D`: maximum remaining depth for `rfp`.
     pub rfp_depth: i32,
+    /// `razor=M`: razoring. At a non-PV node with remaining depth 1 or 2, in a
+    /// quiet position (as for `rfp`) where the side to move has no open-four or
+    /// four-three move, when the static evaluation is below `alpha - M *
+    /// depth`, run the quiescence search and return its value if it fails low.
+    /// 0 = off.
+    pub razor: i32,
 }
 
 impl Default for Params {
@@ -126,6 +132,7 @@ impl Default for Params {
             ttfirst: false,
             rfp: 0,
             rfp_depth: 3,
+            razor: 0,
         }
     }
 }
@@ -179,6 +186,7 @@ impl Params {
                 ("ttfirst", None) => self.ttfirst = v != 0,
                 ("rfp", None) => self.rfp = v.max(0) as i32,
                 ("rfpd", None) => self.rfp_depth = v.clamp(0, 20) as i32,
+                ("razor", None) => self.razor = v.max(0) as i32,
                 _ => return Err(format!("unknown parameter {k}")),
             }
         }
@@ -842,19 +850,23 @@ impl Searcher {
         let me = self.board.side;
         let orig_alpha = alpha;
 
-        // Reverse futility pruning (`rfp`) at non-PV nodes near the leaves.
-        let p = &self.params;
-        if p.rfp > 0
-            && ply > 0
-            && depth <= p.rfp_depth
-            && beta - alpha == 1
-            && beta.abs() < MATE_BOUND
-            && self.quiet_node()
-        {
-            let margin = p.rfp * depth;
+        // Reverse futility pruning (`rfp`) and razoring (`razor`) at non-PV
+        // nodes near the leaves, on the static evaluation.
+        let (rfp, razor) = (self.params.rfp, self.params.razor);
+        let do_rfp = rfp > 0 && depth <= self.params.rfp_depth;
+        let do_razor = razor > 0 && depth <= 2;
+        if (do_rfp || do_razor) && ply > 0 && beta - alpha == 1 && beta.abs() < MATE_BOUND && self.quiet_node() {
             let eval = self.evaluate();
-            if eval - margin >= beta {
+            if do_rfp && eval - rfp * depth >= beta {
                 return eval;
+            }
+            let b = &self.board;
+            let attack = b.p4count[me as usize][P4_F4 as usize] + b.p4count[me as usize][P4_B4_F3 as usize] > 0;
+            if do_razor && !attack && eval + razor * depth < alpha {
+                let v = self.qsearch(alpha, beta, ply, 0);
+                if v <= alpha || self.stop {
+                    return v;
+                }
             }
         }
 
