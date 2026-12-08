@@ -119,6 +119,18 @@ pub struct Params {
     /// entry (shared across SMP threads) and refine interior static evals with
     /// transposition-table bounds (Rapfi's `computeStaticEval`).
     pub tteval: bool,
+    /// `impr=1`: track the static-evaluation improving trend (`eval[ply] >
+    /// eval[ply-2]`) to tighten `rfp` when improving and increase `lmp`/`lmr2`
+    /// pruning/reductions when not improving.
+    pub impr: bool,
+    /// `fp=M`: move-level futility pruning. At a non-PV `Gen::Normal` node with
+    /// remaining depth 1 or 2, in a quiet position, when `eval + M * depth <=
+    /// alpha` and at least one move has been searched (`best > -MATE_BOUND`),
+    /// stop searching quiet moves (`ord < 600`). 0 = off.
+    pub fp: i32,
+    /// `iir=D`: internal iterative reduction. Away from the root, when no hash
+    /// move is available and `depth >= D`, reduce `depth` by 1. 0 = off.
+    pub iir: i32,
 }
 
 impl Default for Params {
@@ -160,6 +172,9 @@ impl Default for Params {
             lmr2: 0,
             hmal: false,
             tteval: false,
+            impr: false,
+            fp: 0,
+            iir: 0,
         }
     }
 }
@@ -220,6 +235,9 @@ impl Params {
                 ("lmr2", None) => self.lmr2 = v.clamp(0, 300) as i32,
                 ("hmal", None) => self.hmal = v != 0,
                 ("tteval", None) => self.tteval = v != 0,
+                ("impr", None) => self.impr = v != 0,
+                ("fp", None) => self.fp = v.max(0) as i32,
+                ("iir", None) => self.iir = v.clamp(0, 20) as i32,
                 _ => return Err(format!("unknown parameter {k}")),
             }
         }
@@ -228,6 +246,7 @@ impl Params {
 }
 
 const EVAL_NONE: i16 = i16::MIN;
+const EVAL_NONE_I32: i32 = i32::MIN;
 
 #[derive(Clone, Copy)]
 struct TTEntry {
@@ -459,6 +478,7 @@ pub struct Searcher {
     pub params: Params,
     tt: Arc<Tt>,
     killers: [[Pos; 2]; MAX_PLY],
+    static_evals: [i32; MAX_PLY],
     history: Vec<[i32; SIZE]>,
     move_bufs: Vec<Vec<(Pos, i32)>>,
     mark: Vec<u32>,
@@ -500,6 +520,7 @@ impl Searcher {
             params,
             tt,
             killers: [[NO_POS; 2]; MAX_PLY],
+            static_evals: [EVAL_NONE_I32; MAX_PLY],
             history: vec![[0; SIZE]; 2],
             move_bufs: (0..MAX_PLY + 1).map(|_| Vec::with_capacity(128)).collect(),
             mark: vec![0; SIZE],
@@ -935,7 +956,7 @@ impl Searcher {
         }
     }
 
-    fn negamax(&mut self, depth: i32, mut alpha: i32, beta: i32, ply: usize) -> i32 {
+    fn negamax(&mut self, mut depth: i32, mut alpha: i32, beta: i32, ply: usize) -> i32 {
         self.nodes += 1;
         crate::stat!(crate::stats::NEG_NODES, 1);
         self.check_time();
@@ -980,37 +1001,70 @@ impl Searcher {
 
         let me = self.board.side;
         let orig_alpha = alpha;
+        let pv = beta - orig_alpha > 1;
 
-        // Reverse futility pruning (`rfp`) and razoring (`razor`) at non-PV
-        // nodes near the leaves, on the static evaluation.
-        let (rfp, razor) = (self.params.rfp, self.params.razor);
+        // Static-evaluation pruning (`rfp`, `razor`, `fp`) and improving trend (`impr`).
+        let (rfp, razor, fp) = (self.params.rfp, self.params.razor, self.params.fp);
         let do_rfp = rfp > 0 && depth <= self.params.rfp_depth;
         let do_razor = razor > 0 && depth <= 2;
-        if (do_rfp || do_razor) && ply > 0 && beta - alpha == 1 && beta.abs() < MATE_BOUND && self.quiet_node() {
-            let mut eval = self.eval_cached(key, tt_eval);
-            if self.params.tteval {
-                if let Some(e) = tt_hit {
-                    if e.flag != EVAL_ONLY {
-                        let ts = Self::from_tt(e.score, ply);
-                        if ts.abs() < MATE_BOUND
-                            && (e.flag == EXACT || (e.flag == LOWER && ts > eval) || (e.flag == UPPER && ts < eval))
-                        {
-                            eval = ts;
+        let do_fp = fp > 0 && depth <= 2;
+        let non_pv_prunable = ply > 0 && !pv && beta.abs() < MATE_BOUND;
+        let mut fp_prune = false;
+        let mut not_improving = false;
+        if ((do_rfp || do_razor || do_fp) && non_pv_prunable) || self.params.impr {
+            if self.quiet_node() {
+                let raw_eval = self.eval_cached(key, tt_eval);
+                let mut eval = raw_eval;
+                if self.params.tteval {
+                    if let Some(e) = tt_hit {
+                        if e.flag != EVAL_ONLY {
+                            let ts = Self::from_tt(e.score, ply);
+                            if ts.abs() < MATE_BOUND
+                                && (e.flag == EXACT
+                                    || (e.flag == LOWER && ts > eval)
+                                    || (e.flag == UPPER && ts < eval))
+                            {
+                                eval = ts;
+                            }
                         }
                     }
                 }
-            }
-            if do_rfp && eval - rfp * depth >= beta {
-                return eval;
-            }
-            let b = &self.board;
-            let attack = b.p4count[me as usize][P4_F4 as usize] + b.p4count[me as usize][P4_B4_F3 as usize] > 0;
-            if do_razor && !attack && eval + razor * depth < alpha {
-                let v = self.qsearch(alpha, beta, ply, 0);
-                if v <= alpha || self.stop {
-                    return v;
+                let mut improving = false;
+                if self.params.impr {
+                    self.static_evals[ply] = raw_eval;
+                    if ply >= 2 && self.static_evals[ply - 2] != EVAL_NONE_I32 {
+                        improving = raw_eval > self.static_evals[ply - 2];
+                        not_improving = !improving;
+                    }
                 }
+                if non_pv_prunable {
+                    if do_rfp {
+                        let margin = rfp * depth - if improving { rfp / 2 } else { 0 };
+                        if eval - margin >= beta {
+                            return eval;
+                        }
+                    }
+                    let b = &self.board;
+                    let attack =
+                        b.p4count[me as usize][P4_F4 as usize] + b.p4count[me as usize][P4_B4_F3 as usize] > 0;
+                    if do_razor && !attack && eval + razor * depth < alpha {
+                        let v = self.qsearch(alpha, beta, ply, 0);
+                        if v <= alpha || self.stop {
+                            return v;
+                        }
+                    }
+                    if do_fp && eval + fp * depth <= alpha {
+                        fp_prune = true;
+                    }
+                }
+            } else if self.params.impr {
+                self.static_evals[ply] = EVAL_NONE_I32;
             }
+        }
+
+        // Internal iterative reduction (`iir`): reduce depth when no hash move is available.
+        if self.params.iir > 0 && ply > 0 && depth >= self.params.iir && tt_move == NO_POS {
+            depth -= 1;
         }
 
         // Hash move first (`ttfirst`): on a fail high, no move generation.
@@ -1082,21 +1136,25 @@ impl Searcher {
         }
         let lmp_limit = if self.params.lmp > 0
             && ply > 0
-            && beta - orig_alpha == 1
+            && !pv
             && kind == Gen::Normal
             && depth <= self.params.lmp_depth
         {
-            self.params.lmp + depth as usize
+            let base = self.params.lmp + depth as usize;
+            if not_improving { ((base * 2 + 1) / 3).max(2) } else { base }
         } else {
             0
         };
+        let do_move_fp = fp_prune && kind == Gen::Normal;
         for i in 0..moves.len() {
             let (m, ord) = moves[i];
             if pre.is_some_and(|p| p.0 == m) {
                 continue;
             }
-            if lmp_limit > 0 && searched >= lmp_limit && ord < 600 && best > -MATE_BOUND {
-                break;
+            if ord < 600 && best > -MATE_BOUND {
+                if (lmp_limit > 0 && searched >= lmp_limit) || (do_move_fp && searched > 0) {
+                    break;
+                }
             }
             searched += 1;
             let st = self.board.make(m);
@@ -1117,8 +1175,10 @@ impl Searcher {
                     if self.params.lmr2 > 0 {
                         if depth >= 2 && i >= 1 + usize::from(ply == 0) {
                             let mut red = (0.35 + (self.params.lmr2 as f32 / 100.0) * 0.60 * lmr_log(depth, i)) as i32;
-                            if beta - orig_alpha > 1 {
+                            if pv {
                                 red -= 1;
+                            } else if not_improving && red >= 1 {
+                                red += 1;
                             }
                             if self.killers[ply][0] == m || self.killers[ply][1] == m {
                                 red -= 1;
@@ -1571,6 +1631,7 @@ impl Searcher {
         self.nodes = 0;
         self.seldepth = 0;
         self.killers = [[NO_POS; 2]; MAX_PLY];
+        self.static_evals = [EVAL_NONE_I32; MAX_PLY];
         for h in self.history.iter_mut() {
             for v in h.iter_mut() {
                 *v /= 4;
