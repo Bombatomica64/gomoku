@@ -88,7 +88,7 @@ pub struct Params {
     /// with remaining depth <= `rfpd`, in a quiet position (`quiet_node`: no
     /// five threat, open-three threat or capture win for either side), return
     /// the static evaluation when it is >= `beta + M * depth`. Calls the
-    /// evaluation at those interior nodes, so pair it with `ecache`. 0 = off.
+    /// evaluation at those interior nodes, so pair it with `tteval`. 0 = off.
     pub rfp: i32,
     /// `rfpd=D`: maximum remaining depth for `rfp`.
     pub rfp_depth: i32,
@@ -161,20 +161,20 @@ impl Default for Params {
             tf_temp: 100,
             tf_keep: 0,
             tf_cut: 0,
-            qtt: false,
+            qtt: true,
             ttfirst: false,
-            rfp: 0,
+            rfp: 1500,
             rfp_depth: 3,
-            razor: 0,
-            lmp: 0,
+            razor: 1500,
+            lmp: 2,
             lmp_depth: 4,
-            wmin: 0,
-            lmr2: 0,
-            hmal: false,
-            tteval: false,
-            impr: false,
-            fp: 0,
-            iir: 0,
+            wmin: 12,
+            lmr2: 150,
+            hmal: true,
+            tteval: true,
+            impr: true,
+            fp: 1500,
+            iir: 4,
         }
     }
 }
