@@ -134,6 +134,15 @@ pub struct Params {
     /// `iir=D`: internal iterative reduction. Away from the root, when no hash
     /// move is available and `depth >= D`, reduce `depth` by 1. 0 = off.
     pub iir: i32,
+    /// `asp=W`: half-width of the aspiration window around the previous
+    /// iteration's score (from depth 4).
+    pub asp: i32,
+    /// `lmrb=B`: base of the `lmr2` reduction, in hundredths of a ply.
+    pub lmrb: i32,
+    /// `lmrh=H`: with `hmal`, one ply less reduction per `H` of history.
+    pub lmrh: i32,
+    /// `rfpi=P`: `rfp` margin discount when improving, in percent of `rfp`.
+    pub rfpi: i32,
 }
 
 impl Default for Params {
@@ -179,6 +188,10 @@ impl Default for Params {
             impr: true,
             fp: 1500,
             iir: 4,
+            asp: 400,
+            lmrb: 35,
+            lmrh: 6000,
+            rfpi: 50,
         }
     }
 }
@@ -243,6 +256,10 @@ impl Params {
                 ("impr", None) => self.impr = v != 0,
                 ("fp", None) => self.fp = v.max(0) as i32,
                 ("iir", None) => self.iir = v.clamp(0, 20) as i32,
+                ("asp", None) => self.asp = v.clamp(1, 100_000) as i32,
+                ("lmrb", None) => self.lmrb = v.clamp(-200, 300) as i32,
+                ("lmrh", None) => self.lmrh = v.clamp(100, 1_000_000) as i32,
+                ("rfpi", None) => self.rfpi = v.clamp(0, 100) as i32,
                 _ => return Err(format!("unknown parameter {k}")),
             }
         }
@@ -1039,7 +1056,7 @@ impl Searcher {
                 }
                 if non_pv_prunable {
                     if do_rfp {
-                        let margin = rfp * depth - if improving { rfp / 2 } else { 0 };
+                        let margin = rfp * depth - if improving { rfp * self.params.rfpi / 100 } else { 0 };
                         if eval - margin >= beta {
                             return eval;
                         }
@@ -1174,7 +1191,7 @@ impl Searcher {
                 if self.params.lmr && kind == Gen::Normal && ord < 600 {
                     if self.params.lmr2 > 0 {
                         if depth >= 2 && i >= 1 + usize::from(ply == 0) {
-                            let mut red = (0.35 + (self.params.lmr2 as f32 / 100.0) * 0.60 * lmr_log(depth, i)) as i32;
+                            let mut red = (self.params.lmrb as f32 / 100.0 + (self.params.lmr2 as f32 / 100.0) * 0.60 * lmr_log(depth, i)) as i32;
                             if pv {
                                 red -= 1;
                             } else if not_improving && red >= 1 {
@@ -1189,7 +1206,7 @@ impl Searcher {
                                 red += 1;
                             }
                             if self.params.hmal {
-                                red -= self.history[me as usize][m as usize] / 6000;
+                                red -= self.history[me as usize][m as usize] / self.params.lmrh;
                             } else if self.history[me as usize][m as usize] >= 8192 {
                                 red -= 1;
                             }
@@ -1655,7 +1672,7 @@ impl Searcher {
         for depth in 1..=self.params.max_depth {
             // aspiration window
             let (mut lo, mut hi) = if depth >= 4 && prev_score.abs() < MATE_BOUND {
-                (prev_score - 400, prev_score + 400)
+                (prev_score - self.params.asp, prev_score + self.params.asp)
             } else {
                 (-INF, INF)
             };
