@@ -52,6 +52,9 @@ pub struct Params {
     pub nodes: u64,
     /// Use the learned evaluation (`nn.rs`) when a network is loaded.
     pub nn: bool,
+    /// Take the learned evaluation from `GOMOKU_NN_ALT` instead (arena
+    /// comparisons of two networks).
+    pub nn_alt: bool,
     /// Root move-ordering bonus per unit of transformer policy probability
     /// (`tf.rs`, when a network is loaded); 0 = off.
     pub tf: i32,
@@ -155,6 +158,7 @@ impl Default for Params {
             hard_ms: 1000,
             nodes: 0,
             nn: false,
+            nn_alt: false,
             tf: 0,
             tf_alt: false,
             tf_mode: 0,
@@ -218,6 +222,7 @@ impl Params {
                 ("hard", None) => self.hard_ms = v.max(0) as u64,
                 ("nodes", None) => self.nodes = v.max(0) as u64,
                 ("nn", None) => self.nn = v != 0,
+                ("nn_alt", None) => self.nn_alt = v != 0,
                 ("tf", None) => self.tf = v.max(0) as i32,
                 ("tfalt", None) => self.tf_alt = v != 0,
                 ("tfmode", None) => self.tf_mode = v.clamp(0, 1) as u8,
@@ -514,7 +519,7 @@ impl Searcher {
     fn with_tt(board: Board, params: Params, tt: Arc<Tt>) -> Searcher {
         let mut board = board;
         board.set_weights(params.cell);
-        board.set_nn(params.nn);
+        board.set_nn_alt(params.nn, params.nn_alt);
         Searcher {
             board,
             params,
@@ -546,7 +551,7 @@ impl Searcher {
     pub fn set_board(&mut self, board: &Board) {
         self.board = board.clone();
         self.board.set_weights(self.params.cell);
-        self.board.set_nn(self.params.nn);
+        self.board.set_nn_alt(self.params.nn, self.params.nn_alt);
     }
 
     pub fn clear(&mut self) {
@@ -585,15 +590,10 @@ impl Searcher {
         let me = self.board.side as usize;
         #[cfg(feature = "stats")]
         let t0 = Instant::now();
-        let pool = self.board.nn_pool(me)?;
-        let net = crate::nn::net()?;
-        #[cfg(feature = "stats")]
-        let t1 = Instant::now();
-        let b = &self.board;
-        let logit = net.head(&pool, b.captures[me], b.captures[1 - me]);
+        let net = crate::nn::net_by(self.params.nn_alt)?;
+        let logit = self.board.nn_logit_with(net, me)?;
         crate::stat!(crate::stats::EVAL_NN, 1);
-        crate::stat!(crate::stats::NN_REFRESH_NS, (t1 - t0).as_nanos());
-        crate::stat!(crate::stats::NN_HEAD_NS, t1.elapsed().as_nanos());
+        crate::stat!(crate::stats::NN_REFRESH_NS, t0.elapsed().as_nanos());
         Some(((logit * net.scale) as i32).clamp(-30000, 30000))
     }
 
