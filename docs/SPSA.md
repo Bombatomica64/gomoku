@@ -126,8 +126,12 @@ pair scores.
 
 | test | settings | W–L–D (tuned) | score | Elo | speed / timing (tuned vs main) |
 |---|---|---|---:|---:|---|
-| fixed-node | 1 thread, 200k nodes/move, seed 901 | *running* | | | |
+| fixed-node | 1 thread, 200k nodes/move, seed 901 | **333–267–0** | 55.5% | **+38 ±19** | avg nodes/move 137.6k vs 135.4k; depth ≥ 10 on 85.3% vs 85.9% of moves; 257 vs 251 kn/s (single thread on a loaded machine: compare only the ratio) |
 | timed | 4 threads, 450 ms/move, seed TBD | *pending (needs a free machine)* | | | |
+
+Fixed-node verdict: pass (lower bound +19 > 0). The tuned engine reaches the
+same depths with the same node counts, so the gain is from better pruning
+choices, not from searching more.
 
 The fixed-node test checks that the tuned parameters play better for the same
 amount of search (and at 2× the tuning budget, closer to real play). The
