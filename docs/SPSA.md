@@ -127,11 +127,20 @@ pair scores.
 | test | settings | W–L–D (tuned) | score | Elo | speed / timing (tuned vs main) |
 |---|---|---|---:|---:|---|
 | fixed-node | 1 thread, 200k nodes/move, seed 901 | **333–267–0** | 55.5% | **+38 ±19** | avg nodes/move 137.6k vs 135.4k; depth ≥ 10 on 85.3% vs 85.9% of moves; 257 vs 251 kn/s (single thread on a loaded machine: compare only the ratio) |
-| timed | 4 threads, 450 ms/move, seed TBD | *pending (needs a free machine)* | | | |
+| timed | 4 threads, 450 ms/move, seed 911 | **340–260–0** | 56.7% | **+47 ±19** | 1194 vs 1150 kn/s; avg 298 vs 287 ms, p90 520 vs 496 ms, p99 1001 vs 1001 ms; >500 ms on 10.3% vs 9.9% of moves; depth ≥ 10 on 95.2% vs 96.5% |
 
 Fixed-node verdict: pass (lower bound +19 > 0). The tuned engine reaches the
 same depths with the same node counts, so the gain is from better pruning
 choices, not from searching more.
+
+Timed verdict: pass (lower bound +28 > 0). The arena started on a free
+machine (load < 4); unrelated builds from other projects raised the load in the
+last part of the run, which slows both engines alike. The tuned engine is
+slightly slower per move (+11 ms average, as the wider beam `wmin=18` costs a
+little) and reaches depth 10 a little less often (95.2% vs 96.5%), but still
+wins clearly.
+
+Combined (1200 games): 673–527, **+42 ±13 Elo**.
 
 The fixed-node test checks that the tuned parameters play better for the same
 amount of search (and at 2× the tuning budget, closer to real play). The
