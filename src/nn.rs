@@ -48,6 +48,42 @@ const CAPS: usize = 10;
 const POOL_DIV: f32 = 32.0;
 /// Largest hidden layer a file may ask for.
 const MAX_H: usize = 256;
+/// Largest region layer (GMN4) a file may ask for.
+const MAX_K: usize = 32;
+/// Type of each of the 9 board regions (row-major 3x3 grid): 0 corner, 1 edge, 2 centre.
+const REGION_TYPE: [usize; 9] = [0, 1, 0, 1, 2, 1, 0, 1, 0];
+
+/// Region (0..9) of every padded board cell index (precomputed at compile time
+/// so `Acc::refresh` avoids division/modulo on every dirty cell).
+const REGION_LUT: [u8; crate::board::SIZE] = {
+    let mut lut = [0u8; crate::board::SIZE];
+    let mut y = 0;
+    while y < crate::board::N {
+        let by = (y >= 6) as u8 + (y >= 13) as u8;
+        let mut x = 0;
+        while x < crate::board::N {
+            let bx = (x >= 6) as u8 + (x >= 13) as u8;
+            lut[(y + crate::board::PAD) * crate::board::W + x + crate::board::PAD] = by * 3 + bx;
+            x += 1;
+        }
+        y += 1;
+    }
+    lut
+};
+
+/// Pooled clipped cell vectors of one perspective: over the whole board,
+/// and per region (GMN4 networks; kept at zero otherwise).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Pools {
+    pub global: [i32; D],
+    pub region: [[i32; D]; 9],
+}
+
+impl Default for Pools {
+    fn default() -> Pools {
+        Pools { global: [0; D], region: [[0; D]; 9] }
+    }
+}
 
 /// One vector of `D` fixed-point lanes.
 type Lanes = [i16; D];
@@ -71,7 +107,13 @@ pub struct Net {
     /// saturated at the end.
     narrow: bool,
     h: usize,
-    /// First layer, transposed: (D + CAPS) x h, so the hidden layer is a sum of rows.
+    /// Region layer width (GMN4; 0 = no region pooling).
+    k: usize,
+    /// Region layer weights, transposed to [type][D][k] (each input adds a
+    /// row to the k outputs), and biases [type][k].
+    rw: Vec<f32>,
+    rb: Vec<f32>,
+    /// First layer, transposed: (D + 9k + CAPS) x h, so the hidden layer is a sum of rows.
     w1t: Vec<f32>,
     b1: Vec<f32>,
     w2: Vec<f32>,
@@ -80,6 +122,7 @@ pub struct Net {
 }
 
 static NET: OnceLock<Option<Net>> = OnceLock::new();
+static ALT_NET: OnceLock<Option<Net>> = OnceLock::new();
 
 /// The network built into the executable (`nets/small-nn.bin`).
 static EMBEDDED: &[u8] = include_bytes!("../nets/small-nn.bin");
@@ -98,6 +141,31 @@ pub fn net() -> Option<&'static Net> {
         parsed.map_err(|e| eprintln!("{name}: {e}")).ok()
     })
     .as_ref()
+}
+
+/// Alternate learned evaluation loaded from `GOMOKU_NN_ALT` (for head-to-head
+/// arena comparisons of two networks in one process, `nn_alt=1`).
+pub fn alt_net() -> Option<&'static Net> {
+    ALT_NET
+        .get_or_init(|| {
+            let path = std::env::var("GOMOKU_NN_ALT").ok()?;
+            std::fs::read(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|b| Net::parse(&b))
+                .map_err(|e| eprintln!("GOMOKU_NN_ALT={path}: {e}"))
+                .ok()
+        })
+        .as_ref()
+}
+
+/// Primary (`alt = false`) or alternate (`alt = true`) learned evaluation.
+#[inline(always)]
+pub fn net_by(alt: bool) -> Option<&'static Net> {
+    if alt {
+        alt_net()
+    } else {
+        net()
+    }
 }
 
 /// One side of a line seen by the player with stone code `own`, walking from
@@ -158,22 +226,26 @@ impl Net {
         let b1 = f(h);
         let w2 = f(h);
         let b2 = f(1)[0];
-        Net::new(e, cell_bias, h, transpose(&w1, h), b1, w2, b2, 1000.0)
+        Net::new(e, cell_bias, h, transpose(&w1, h, D + CAPS), b1, w2, b2, 1000.0)
     }
 
     /// File layout (little endian): b"GMN2", u32 D, u32 H, f32 scale,
     /// i16[ROWS*D] table, i16[D] cell bias, f32[H*(D+10)] w1, f32[H] b1,
-    /// f32[H] w2, f32 b2.
-    fn parse(b: &[u8]) -> Result<Net, String> {
+    /// f32[H] w2, f32 b2. GMN4 (region pooling) adds u32 K after the scale,
+    /// and f32[3*K*D] region weights and f32[3*K] region biases after the
+    /// cell bias; w1 is then f32[H*(D+9K+10)].
+    pub fn parse(b: &[u8]) -> Result<Net, String> {
         let mut at = 0usize;
         let mut take = |n: usize| -> Result<&[u8], String> {
             let s = b.get(at..at + n).ok_or("file too short")?;
             at += n;
             Ok(s)
         };
-        if take(4)? != b"GMN2" {
+        let magic = take(4)?;
+        if magic != b"GMN2" && magic != b"GMN4" {
             return Err("bad magic".into());
         }
+        let regions = magic == b"GMN4";
         let u32_ = |s: &[u8]| u32::from_le_bytes(s.try_into().unwrap()) as usize;
         let d = u32_(take(4)?);
         let h = u32_(take(4)?);
@@ -181,23 +253,45 @@ impl Net {
             return Err(format!("unsupported shape D={d} H={h}"));
         }
         let scale = f32::from_le_bytes(take(4)?.try_into().unwrap());
+        let k = if regions { u32::from_le_bytes(take(4)?.try_into().unwrap()) as usize } else { 0 };
+        if regions && (k == 0 || k > MAX_K || k % 8 != 0) {
+            return Err(format!("unsupported region width K={k}"));
+        }
         let i16s = |s: &[u8]| s.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>();
         let f32s = |s: &[u8]| s.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<_>>();
         let e = i16s(take(ROWS * D * 2)?);
         let cb = i16s(take(D * 2)?);
-        let w1 = f32s(take(h * (D + CAPS) * 4)?);
+        let rw = f32s(take(3 * k * D * 4)?);
+        let rb = f32s(take(3 * k * 4)?);
+        let n_in = D + 9 * k + CAPS;
+        let w1 = f32s(take(h * n_in * 4)?);
         let b1 = f32s(take(h * 4)?);
         let w2 = f32s(take(h * 4)?);
         let b2 = f32s(take(4)?)[0];
+        if at != b.len() {
+            return Err(format!("{} trailing bytes", b.len() - at));
+        }
         let mut cell_bias = [0i16; D];
         cell_bias.copy_from_slice(&cb);
-        Ok(Net::new(e, cell_bias, h, transpose(&w1, h), b1, w2, b2, scale))
+        let mut net = Net::new(e, cell_bias, h, transpose(&w1, h, n_in), b1, w2, b2, scale);
+        // File order [type][k][D] -> [type][D][k].
+        let mut rwt = vec![0.0; rw.len()];
+        for t in 0..3 {
+            for j in 0..k {
+                for i in 0..D {
+                    rwt[(t * D + i) * k + j] = rw[(t * k + j) * D + i];
+                }
+            }
+        }
+        (net.k, net.rw, net.rb) = (k, rwt, rb);
+        Ok(net)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn new(e: Vec<i16>, cell_bias: Lanes, h: usize, w1t: Vec<f32>, b1: Vec<f32>, w2: Vec<f32>, b2: f32, scale: f32) -> Net {
         let e = e.chunks_exact(D).map(|r| Line(r.try_into().unwrap())).collect();
-        let mut net = Net { e, view: view_tables(), cell_bias, narrow: false, h, w1t, b1, w2, b2, scale };
+        let mut net =
+            Net { e, view: view_tables(), cell_bias, narrow: false, h, k: 0, rw: Vec::new(), rb: Vec::new(), w1t, b1, w2, b2, scale };
         net.narrow = net.fits_i16();
         net
     }
@@ -287,7 +381,12 @@ impl Net {
 
     /// Logit for the side whose accumulator is `pool`, with `own`/`opp`
     /// captured pairs.
-    pub fn head(&self, pool: &[i32; D], own: u8, opp: u8) -> f32 {
+    pub fn head(&self, pool: &Pools, own: u8, opp: u8) -> f32 {
+        #[cfg(target_arch = "x86_64")]
+        if self.k > 0 && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            // SAFETY: the CPU supports AVX2 and FMA.
+            return unsafe { self.head_gmn4_fma(pool, own, opp) };
+        }
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx2") {
             // SAFETY: the CPU supports AVX2.
@@ -298,34 +397,182 @@ impl Net {
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
-    unsafe fn head_avx2(&self, pool: &[i32; D], own: u8, opp: u8) -> f32 {
+    unsafe fn head_avx2(&self, pool: &Pools, own: u8, opp: u8) -> f32 {
         self.head_impl(pool, own, opp)
+    }
+
+    /// Fast AVX2+FMA head for GMN4 region-pooling networks. Derives the global
+    /// pool by summing the 9 region pools (so `Acc::refresh` only updates one
+    /// region per dirty cell), runs branchless FMA matmuls for the region
+    /// layer, and uses FMA register tiles for the hidden layer.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn head_gmn4_fma(&self, pools: &Pools, own: u8, opp: u8) -> f32 {
+        let (h, k) = (self.h, self.k);
+        let norm = 1.0 / (POOL_DIV * Q as f32);
+        let mut active = [(0u32, 0.0f32); D + 9 * MAX_K + 2];
+        let mut n = 0;
+        let caps = D + 9 * k;
+        active[n] = ((caps + own.min(4) as usize) as u32, 1.0);
+        n += 1;
+        active[n] = ((caps + 5 + opp.min(4) as usize) as u32, 1.0);
+        n += 1;
+
+        let mut global = [0i32; D];
+        for r in 0..9 {
+            let reg = &pools.region[r];
+            for i in 0..D {
+                global[i] += reg[i];
+            }
+            let t = REGION_TYPE[r];
+            let rw_base = t * D * k;
+            let rb_base = t * k;
+            let mut rf = [0.0f32; D];
+            for i in 0..D {
+                rf[i] = reg[i] as f32 * norm;
+            }
+            for c in (0..k).step_by(8) {
+                let mut yv: [f32; 8] = self.rb[rb_base + c..rb_base + c + 8].try_into().unwrap();
+                for i in 0..D {
+                    let x = rf[i];
+                    let w: &[f32; 8] = self.rw[rw_base + i * k + c..rw_base + i * k + c + 8].try_into().unwrap();
+                    for j in 0..8 {
+                        yv[j] = w[j].mul_add(x, yv[j]);
+                    }
+                }
+                for j in 0..8 {
+                    let y = yv[j].clamp(0.0, 1.0);
+                    if y != 0.0 {
+                        active[n] = ((D + r * k + c + j) as u32, y);
+                        n += 1;
+                    }
+                }
+            }
+        }
+        for i in 0..D {
+            if global[i] != 0 {
+                active[n] = (i as u32, global[i] as f32 * norm);
+                n += 1;
+            }
+        }
+        let active = &active[..n];
+        let mut buf = [0.0f32; MAX_H];
+        let acc = &mut buf[..h];
+        acc.copy_from_slice(&self.b1);
+        if h % 32 == 0 {
+            self.hidden_tiles_fma::<32>(acc, active);
+        } else if h % 8 == 0 {
+            self.hidden_tiles_fma::<8>(acc, active);
+        } else {
+            for &(row, x) in active {
+                let row = row as usize;
+                for (a, w) in acc.iter_mut().zip(&self.w1t[row * h..(row + 1) * h]) {
+                    *a = w.mul_add(x, *a);
+                }
+            }
+        }
+        let mut out = self.b2;
+        for (a, w) in acc.iter().zip(&self.w2) {
+            out = w.mul_add(a.clamp(0.0, 1.0), out);
+        }
+        out
+    }
+
+    #[inline(always)]
+    fn hidden_tiles_fma<const T: usize>(&self, acc: &mut [f32], active: &[(u32, f32)]) {
+        let h = self.h;
+        for t0 in (0..h).step_by(T) {
+            let mut a: [f32; T] = acc[t0..t0 + T].try_into().unwrap();
+            for &(row, x) in active {
+                let w: &[f32; T] = self.w1t[row as usize * h + t0..][..T].try_into().unwrap();
+                for j in 0..T {
+                    a[j] = w[j].mul_add(x, a[j]);
+                }
+            }
+            acc[t0..t0 + T].copy_from_slice(&a);
+        }
     }
 
     /// The same float operations in the same order whatever the target (AVX2
     /// only widens the lanes of the first layer, and Rust never fuses
     /// `a + w * x`), so the logit is bit for bit that of the plain code.
     #[inline(always)]
-    fn head_impl(&self, pool: &[i32; D], own: u8, opp: u8) -> f32 {
-        let h = self.h;
+    fn head_impl(&self, pools: &Pools, own: u8, opp: u8) -> f32 {
+        let (h, k) = (self.h, self.k);
+        // The nonzero inputs of the hidden layer as (row of w1t, value), in a
+        // fixed order: the one-hot capture inputs, the region outputs, the
+        // global pool.
+        let mut active = [(0u32, 0.0f32); D + 9 * MAX_K + 2];
+        let mut n = 0;
+        let caps = D + 9 * k;
+        for i in [caps + own.min(4) as usize, caps + 5 + opp.min(4) as usize] {
+            active[n] = (i as u32, 1.0);
+            n += 1;
+        }
+        let norm = 1.0 / (POOL_DIV * Q as f32);
+        // Region layer: per region, k clipped outputs from its pooled vector.
+        for r in 0..9 * (k > 0) as usize {
+            let t = REGION_TYPE[r];
+            let mut ybuf = [0.0f32; MAX_K];
+            let y = &mut ybuf[..k];
+            y.copy_from_slice(&self.rb[t * k..(t + 1) * k]);
+            let reg = &pools.region[r];
+            // k is a multiple of 8 (checked when loading): 8 outputs at a time.
+            for c in (0..k).step_by(8) {
+                let mut yv: [f32; 8] = y[c..c + 8].try_into().unwrap();
+                for i in 0..D {
+                    if reg[i] == 0 {
+                        continue;
+                    }
+                    let x = reg[i] as f32 * norm;
+                    let w: &[f32; 8] = self.rw[(t * D + i) * k + c..][..8].try_into().unwrap();
+                    for j in 0..8 {
+                        yv[j] += w[j] * x;
+                    }
+                }
+                y[c..c + 8].copy_from_slice(&yv);
+            }
+            for j in 0..k {
+                let y = y[j].clamp(0.0, 1.0);
+                if y != 0.0 {
+                    active[n] = ((D + r * k + j) as u32, y);
+                    n += 1;
+                }
+            }
+        }
+        let mut global_from_regions = [0i32; D];
+        if k > 0 {
+            for r in 0..9 {
+                let reg = &pools.region[r];
+                for i in 0..D {
+                    global_from_regions[i] += reg[i];
+                }
+            }
+        }
+        let pool = if k > 0 { &global_from_regions } else { &pools.global };
+        for i in 0..D {
+            // A zero input adds nothing (lanes clipped to 0 on every cell).
+            if pool[i] != 0 {
+                active[n] = (i as u32, pool[i] as f32 * norm);
+                n += 1;
+            }
+        }
+        let active = &active[..n];
         let mut buf = [0.0f32; MAX_H];
         let acc = &mut buf[..h];
         acc.copy_from_slice(&self.b1);
-        // The capture inputs are one-hot: add their two rows.
-        for i in [D + own.min(4) as usize, D + 5 + opp.min(4) as usize] {
-            for (a, w) in acc.iter_mut().zip(&self.w1t[i * h..(i + 1) * h]) {
-                *a += w;
-            }
-        }
-        let norm = 1.0 / (POOL_DIV * Q as f32);
-        for i in 0..D {
-            // A zero input adds nothing (lanes clipped to 0 on every cell).
-            if pool[i] == 0 {
-                continue;
-            }
-            let x = pool[i] as f32 * norm;
-            for (a, w) in acc.iter_mut().zip(&self.w1t[i * h..(i + 1) * h]) {
-                *a += w * x;
+        // Each lane adds its rows in the same order whatever the tiling, so
+        // the result does not depend on it; tiles keep the sums in registers.
+        if h % 32 == 0 {
+            self.hidden_tiles::<32>(acc, active);
+        } else if h % 8 == 0 {
+            self.hidden_tiles::<8>(acc, active);
+        } else {
+            for &(row, x) in active {
+                let row = row as usize;
+                for (a, w) in acc.iter_mut().zip(&self.w1t[row * h..(row + 1) * h]) {
+                    *a += w * x;
+                }
             }
         }
         let mut out = self.b2;
@@ -334,10 +581,24 @@ impl Net {
         }
         out
     }
+
+    #[inline(always)]
+    fn hidden_tiles<const T: usize>(&self, acc: &mut [f32], active: &[(u32, f32)]) {
+        let h = self.h;
+        for t0 in (0..h).step_by(T) {
+            let mut a: [f32; T] = acc[t0..t0 + T].try_into().unwrap();
+            for &(row, x) in active {
+                let w: &[f32; T] = self.w1t[row as usize * h + t0..][..T].try_into().unwrap();
+                for j in 0..T {
+                    a[j] += w[j] * x;
+                }
+            }
+            acc[t0..t0 + T].copy_from_slice(&a);
+        }
+    }
 }
 
-fn transpose(w1: &[f32], h: usize) -> Vec<f32> {
-    let n = D + CAPS;
+fn transpose(w1: &[f32], h: usize, n: usize) -> Vec<f32> {
     let mut t = vec![0.0; n * h];
     for j in 0..h {
         for i in 0..n {
@@ -388,8 +649,8 @@ impl CellSet {
 pub struct Acc {
     /// Clipped vector of each cell, per perspective.
     g: [Vec<Line>; 2],
-    /// Sum over board cells of the clipped cell vectors, per perspective.
-    pool: [[i32; D]; 2],
+    /// Sums of the clipped cell vectors, per perspective.
+    pool: [Pools; 2],
     /// Cells to recompute, per perspective.
     dirty: [CellSet; 2],
     /// Content and line keys each cell vector was last computed from (profiling).
@@ -401,7 +662,7 @@ impl Acc {
     pub fn new(size: usize) -> Acc {
         Acc {
             g: [vec![Line([0; D]); size], vec![Line([0; D]); size]],
-            pool: [[0; D]; 2],
+            pool: [Pools::default(); 2],
             dirty: [CellSet::new(size), CellSet::new(size)],
             #[cfg(feature = "stats")]
             last: [vec![(255, [0; 4]); size], vec![(255, [0; 4]); size]],
@@ -417,7 +678,7 @@ impl Acc {
 
     /// Pooled vector of perspective `p`, bringing the dirty cells up to date
     /// from the board's `cells` and `keys`.
-    pub fn pool(&mut self, net: &Net, p: usize, cells: &[u8], keys: &[[u16; 4]]) -> &[i32; D] {
+    pub fn pool(&mut self, net: &Net, p: usize, cells: &[u8], keys: &[[u16; 4]]) -> &Pools {
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx2") {
             // SAFETY: the CPU supports AVX2.
@@ -436,27 +697,52 @@ impl Acc {
 
     #[inline(always)]
     fn refresh(&mut self, net: &Net, p: usize, cells: &[u8], keys: &[[u16; 4]]) {
-        let pool = &mut self.pool[p];
+        let pools = &mut self.pool[p];
+        let regions = net.k > 0;
         let g = &mut self.g[p];
-        while let Some(c) = self.dirty[p].pop() {
-            crate::stat!(crate::stats::DIRTY, 1);
-            #[cfg(feature = "stats")]
-            {
-                let now = (cells[c], keys[c]);
-                if self.last[p][c] == now {
-                    crate::stat!(crate::stats::DIRTY_SAME, 1);
+        if regions {
+            while let Some(c) = self.dirty[p].pop() {
+                crate::stat!(crate::stats::DIRTY, 1);
+                #[cfg(feature = "stats")]
+                {
+                    let now = (cells[c], keys[c]);
+                    if self.last[p][c] == now {
+                        crate::stat!(crate::stats::DIRTY_SAME, 1);
+                    }
+                    self.last[p][c] = now;
                 }
-                self.last[p][c] = now;
+                let mut v = net.cell_vector(p, cells[c], &keys[c]);
+                for x in v.iter_mut() {
+                    *x = crelu(*x);
+                }
+                let old = &g[c].0;
+                let reg = &mut pools.region[REGION_LUT[c] as usize];
+                for i in 0..D {
+                    reg[i] += (v[i] - old[i]) as i32;
+                }
+                g[c] = Line(v);
             }
-            let mut v = net.cell_vector(p, cells[c], &keys[c]);
-            for x in v.iter_mut() {
-                *x = crelu(*x);
+        } else {
+            while let Some(c) = self.dirty[p].pop() {
+                crate::stat!(crate::stats::DIRTY, 1);
+                #[cfg(feature = "stats")]
+                {
+                    let now = (cells[c], keys[c]);
+                    if self.last[p][c] == now {
+                        crate::stat!(crate::stats::DIRTY_SAME, 1);
+                    }
+                    self.last[p][c] = now;
+                }
+                let mut v = net.cell_vector(p, cells[c], &keys[c]);
+                for x in v.iter_mut() {
+                    *x = crelu(*x);
+                }
+                let old = &g[c].0;
+                for i in 0..D {
+                    pools.global[i] += (v[i] - old[i]) as i32;
+                }
+                g[c] = Line(v);
             }
-            let old = &g[c].0;
-            for i in 0..D {
-                pool[i] += (v[i] - old[i]) as i32;
-            }
-            g[c] = Line(v);
         }
     }
 }
@@ -470,8 +756,9 @@ mod tests {
     #[test]
     fn built_in_network_loads() {
         let net = Net::parse(EMBEDDED).expect("nets/small-nn.bin");
-        // The fast path: rows added in i16 lanes.
+        // The fast path: rows added in i16 lanes, GMN4 3x3 region pooling (K=16).
         assert!(net.narrow);
+        assert_eq!(net.k, 16);
     }
 
     /// The wide (i32) path computes the same cell vectors as the narrow one.
@@ -587,6 +874,59 @@ mod tests {
         }
     }
 
+    /// For GMN4 (region pooling), the AVX2+FMA head agrees with the portable
+    /// head to floating-point rounding (FMA vs mul+add), and incremental
+    /// updates match a fresh board computation.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn gmn4_fma_matches_portable() {
+        if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") {
+            return;
+        }
+        let mut r = 0x517C_C1B7_2722_0A95u64;
+        let mut next = || {
+            r ^= r << 13;
+            r ^= r >> 7;
+            r ^= r << 17;
+            r
+        };
+        for k in [8usize, 16] {
+            let h = 64usize;
+            let e = (0..ROWS * D).map(|_| (next() % 129) as i16 - 64).collect();
+            let mut cell_bias = [0i16; D];
+            for v in cell_bias.iter_mut() {
+                *v = (next() % 129) as i16 - 64;
+            }
+            let mut f = |n: usize| (0..n).map(|_| (next() % 2001) as f32 / 1000.0 - 1.0).collect::<Vec<f32>>();
+            let n_in = D + 9 * k + CAPS;
+            let rw = f(3 * D * k);
+            let rb = f(3 * k);
+            let w1 = f(h * n_in);
+            let b1 = f(h);
+            let w2 = f(h);
+            let b2 = f(1)[0];
+            let mut net = Net::new(e, cell_bias, h, transpose(&w1, h, n_in), b1, w2, b2, 1850.0);
+            (net.k, net.rw, net.rb) = (k, rw, rb);
+            for b in random_boards(97 + k as u64, 8) {
+                let keys: Vec<[u16; 4]> = (0..SIZE).map(|c| std::array::from_fn(|d| b.key(c as Pos, d))).collect();
+                let mut acc = Acc::new(SIZE);
+                for c in all_positions() {
+                    acc.mark(c as usize);
+                }
+                let mut plain = acc.clone();
+                for p in 0..2 {
+                    unsafe { acc.refresh_avx2(&net, p, &b.cells, &keys) };
+                    plain.refresh(&net, p, &b.cells, &keys);
+                    assert_eq!(acc.pool[p], plain.pool[p]);
+                    let (own, opp) = (b.captures[p], b.captures[1 - p]);
+                    let fast = unsafe { net.head_gmn4_fma(&acc.pool[p], own, opp) };
+                    let slow = net.head_impl(&plain.pool[p], own, opp);
+                    assert!((fast - slow).abs() < 1e-4, "k={k} fast={fast} slow={slow}");
+                }
+            }
+        }
+    }
+
     /// Boards after random legal moves near the centre (captures happen).
     fn random_boards(seed: u64, count: usize) -> Vec<Board> {
         let mut r = seed | 1;
@@ -615,10 +955,10 @@ mod tests {
         out
     }
 
-    /// Logits of `net` for both perspectives of each board, as f32 bits,
-    /// from accumulators built from scratch.
-    fn logits(net: &Net, boards: &[Board]) -> Vec<u32> {
-        let mut out = Vec::new();
+    /// Portable and runtime logits of `net` for both perspectives of each
+    /// board, from accumulators built from scratch.
+    fn logits(net: &Net, boards: &[Board]) -> (Vec<u32>, Vec<f32>) {
+        let (mut portable, mut runtime) = (Vec::new(), Vec::new());
         for b in boards {
             let keys: Vec<[u16; 4]> = (0..SIZE).map(|c| std::array::from_fn(|d| b.key(c as Pos, d))).collect();
             let mut acc = Acc::new(SIZE);
@@ -627,29 +967,30 @@ mod tests {
             }
             for p in 0..2 {
                 let pool = *acc.pool(net, p, &b.cells, &keys);
-                out.push(net.head(&pool, b.captures[p], b.captures[1 - p]).to_bits());
+                let (own, opp) = (b.captures[p], b.captures[1 - p]);
+                portable.push(net.head_impl(&pool, own, opp).to_bits());
+                runtime.push(net.head(&pool, own, opp));
             }
         }
-        out
+        (portable, runtime)
     }
 
-    /// Logits of the built-in network for both perspectives of
-    /// `random_boards(0x5EED_1B, 48)`, as f32 bits, recorded with the
-    /// straightforward i32 implementation (main at 4732a66): the optimised
-    /// code must give them bit for bit.
+    /// Portable logits of the built-in GMN4 network (`nn-r2-k16-a08.bin`) for
+    /// both perspectives of `random_boards(0x5EED_1B, 48)`, as f32 bits: the
+    /// portable head must match bit for bit, and the AVX2+FMA head within 1e-4.
     const BUILT_IN_LOGITS: [u32; 96] = [
-        0xbf67ea7a, 0x40802ff4, 0xbe1e00d8, 0x40469398, 0x3fde347e, 0x3ff5f93a, 0x3dd18230, 0x403837f9,
-        0x40a7a12e, 0xbf19fa1c, 0x3f566247, 0x40702ed8, 0xbe640aac, 0x403a3f20, 0x3fdc88e7, 0x3f746090,
-        0xbf9d959c, 0x40aa109c, 0x407a2fe1, 0xbf81887e, 0xbf9cb308, 0x4093f21c, 0xbf8165ea, 0x401eea73,
-        0x3ff1b49c, 0x3f721ef8, 0x3fec5486, 0xbe9f5e1f, 0x406560e9, 0xc0859f5e, 0x401a58a1, 0x400fb22d,
-        0x40410c21, 0x3f4620da, 0x4016f1e1, 0x3f65f65c, 0xbe1c1a17, 0x3fe39288, 0x4016e534, 0x3f1828ef,
-        0x3fb1ae52, 0x400ffcb6, 0x3ed31c2e, 0x402d81f4, 0x407b6add, 0xbb307a00, 0x402748fb, 0xbea16e71,
-        0x3f0f6c49, 0x405263aa, 0x3fe292a6, 0x3f475186, 0x3f806872, 0x3fd92710, 0xbfd1f63b, 0x404d4181,
-        0x40669b28, 0xbd964174, 0x3ffeeedd, 0x3fb645b8, 0x3f2ba00e, 0x3fc13cbe, 0x409a3590, 0xbfbfed94,
-        0x40236a9d, 0xbcabc640, 0x400330b0, 0x3f0461be, 0x3fb45517, 0x3ffce1fa, 0x40223aba, 0x3f49a9b2,
-        0x3f609e60, 0x3fd904db, 0x4071b8a2, 0xbf6cd4d8, 0x4028fe0c, 0x3f0feac7, 0x3f67da12, 0x3fb6e85c,
-        0x3e9cd868, 0x402e8416, 0x3f66960c, 0x400900f5, 0x3f9fc29a, 0x3fac1392, 0x40148c6c, 0x3f9c4973,
-        0x4068478b, 0xbfae94cf, 0xbf3aaa77, 0x4081ffb6, 0x3e4e84f0, 0x3f926ea2, 0x400509e9, 0x3f31cee2,
+        0xbea69087, 0x4080af82, 0xbf04b8dc, 0x4068d549, 0xbf7f70c7, 0xbb78ae00, 0x3da70858, 0x4028f0de,
+        0x40b640a5, 0xbf744603, 0xbf5fb9de, 0x404326fe, 0xbfb27c5e, 0x400c5644, 0x40105a3c, 0x3f32d7bd,
+        0xbf97bedc, 0x409c57f1, 0x40706abe, 0xbf86b60f, 0xbf8d43c7, 0x40857ff7, 0xbedfbeaf, 0x3fa4ad47,
+        0x3fc67ab4, 0x3f9abf52, 0x40050acd, 0xbe9f67cb, 0x4092dfff, 0xc03512d1, 0x40236697, 0x403034f2,
+        0x4006e481, 0xbf8f221a, 0x3ea59881, 0xbd908218, 0x3ca395e0, 0x3fe98ed5, 0x3f1ee746, 0x3f93b766,
+        0x3ecf76ea, 0x4023b740, 0xbe2d2d56, 0x3fb344de, 0x40855a4f, 0x3dee8a62, 0x4041ee43, 0xbe97bfc7,
+        0x3cea0650, 0x40688daa, 0x4003f4a4, 0x3f00c8fe, 0x3f648c5d, 0x3f6ed708, 0xc002f3ca, 0x40854449,
+        0x405aa148, 0xbc07a440, 0x3fa2f218, 0x3faafb57, 0x3f5eeaa4, 0x3f9accc9, 0x406e627c, 0xbf82badb,
+        0x40276be7, 0x3e09028c, 0x4021fe42, 0x3edbfb39, 0x3eabb707, 0xbebf67d2, 0x4008207b, 0x3ffbf1fc,
+        0x3f58df1e, 0x401ad6f6, 0x4084a462, 0xbf277642, 0x4030e373, 0x3f8be449, 0x3f9ccf51, 0x4006187c,
+        0x3f89982c, 0x4027e710, 0xbfbc6923, 0x4034a11e, 0x3f82ccd0, 0x3ff68ec1, 0x402503c3, 0x3f863a9a,
+        0x405feb46, 0xc01e31a2, 0xbf907e20, 0x4099eae6, 0x3f105d04, 0x3fa8b75b, 0x400b5f32, 0x3d0017d8,
     ];
 
     #[test]
@@ -657,13 +998,17 @@ mod tests {
         let net = Net::parse(EMBEDDED).unwrap();
         let boards = random_boards(0x5EED_1B, 48);
         assert!(boards.iter().filter(|b| b.captures.iter().any(|&c| c > 0)).count() >= 5, "want captures");
-        let got = logits(&net, &boards);
+        let (got, runtime) = logits(&net, &boards);
         if std::env::var("PRINT_LOGITS").is_ok() {
             for chunk in got.chunks(8) {
-                println!("{}", chunk.iter().map(|v| format!("{v:#010x},")).collect::<Vec<_>>().join(" "));
+                println!("        {}", chunk.iter().map(|v| format!("{v:#010x},")).collect::<Vec<_>>().join(" "));
             }
         }
         assert_eq!(got, BUILT_IN_LOGITS);
+        for (i, (&exp_bits, &rt)) in BUILT_IN_LOGITS.iter().zip(&runtime).enumerate() {
+            let exp = f32::from_bits(exp_bits);
+            assert!((rt - exp).abs() < 1e-4, "logit {i}: runtime {rt} vs portable {exp}");
+        }
     }
 
     /// Incremental updates (moves, captures, undo) must match a fresh
@@ -704,5 +1049,32 @@ mod tests {
         }
         assert!(checked > 100);
         assert!(b.captures.iter().any(|&c| c > 0) || checked > 0);
+    }
+}
+
+#[cfg(test)]
+mod head_speed {
+    use super::*;
+
+    /// `GOMOKU_NN=net.bin cargo test --release head_speed -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn head_speed() {
+        let path = std::env::var("GOMOKU_NN").unwrap();
+        let net = Net::parse(&std::fs::read(path).unwrap()).unwrap();
+        let mut p = Pools::default();
+        for i in 0..D {
+            p.global[i] = (i as i32 * 37) % 900;
+            for r in 0..9 {
+                p.region[r][i] = ((i + r) as i32 * 53) % 400;
+            }
+        }
+        let t = std::time::Instant::now();
+        let mut s = 0.0;
+        for n in 0..1_000_000 {
+            p.global[n % D] ^= 1;
+            s += net.head(std::hint::black_box(&p), 1, 2);
+        }
+        println!("head {:.0} ns ({s})", t.elapsed().as_nanos() as f64 / 1e6);
     }
 }

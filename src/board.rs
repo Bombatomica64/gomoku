@@ -312,11 +312,17 @@ impl Board {
     /// Change the evaluation weights, recomputing all per-cell values.
     /// Turn the learned evaluation on (if a network is loaded) or off.
     pub fn set_nn(&mut self, on: bool) {
+        self.set_nn_alt(on, false);
+    }
+
+    /// Turn the learned evaluation on or off, selecting primary (`alt = false`)
+    /// or alternate (`alt = true`, `GOMOKU_NN_ALT`).
+    pub fn set_nn_alt(&mut self, on: bool, alt: bool) {
         self.nn = None;
         if !on {
             return;
         }
-        if crate::nn::net().is_some() {
+        if crate::nn::net_by(alt).is_some() {
             let mut acc = crate::nn::Acc::new(SIZE);
             for p in all_positions() {
                 acc.mark(p as usize);
@@ -326,10 +332,23 @@ impl Board {
     }
 
     /// Learned-evaluation pooled vector for perspective `p` (0 black, 1 white).
-    pub fn nn_pool(&mut self, p: usize) -> Option<[i32; crate::nn::D]> {
+    pub fn nn_pool(&mut self, p: usize) -> Option<crate::nn::Pools> {
         let net = crate::nn::net()?;
         let acc = self.nn.as_mut()?;
         Some(*acc.pool(net, p, &self.cells, &self.keys))
+    }
+
+    /// Learned-evaluation logit for perspective `p` (0 black, 1 white).
+    pub fn nn_logit(&mut self, p: usize) -> Option<f32> {
+        let net = crate::nn::net()?;
+        self.nn_logit_with(net, p)
+    }
+
+    /// Learned-evaluation logit using an explicit network.
+    pub fn nn_logit_with(&mut self, net: &crate::nn::Net, p: usize) -> Option<f32> {
+        let acc = self.nn.as_mut()?;
+        let pools = acc.pool(net, p, &self.cells, &self.keys);
+        Some(net.head(pools, self.captures[p], self.captures[1 - p]))
     }
 
     pub fn set_weights(&mut self, w: CellWeights) {
