@@ -30,6 +30,11 @@
 //! MLP are compiled for AVX2 too, picked at run time when the CPU has it (the
 //! crate itself targets baseline x86-64). The network shipped in `nets/small-nn.bin` is built into the executable; the
 //! `GOMOKU_NN` environment variable names another file to use instead.
+//!
+//! `GOMOKU_NN` / `GOMOKU_NN_ALT` may also name a GMN7 file: a Rapfi-style
+//! baked 11-cell line network with its own accumulator (`nn/gmn7.rs`,
+//! trained by `tools/nn/train_gmn7.py`). `Model` and `NnState` dispatch
+//! between the two kinds.
 
 use std::sync::OnceLock;
 
@@ -121,22 +126,71 @@ pub struct Net {
     pub scale: f32,
 }
 
-static NET: OnceLock<Option<Net>> = OnceLock::new();
-static ALT_NET: OnceLock<Option<Net>> = OnceLock::new();
+pub mod gmn7;
+
+pub use gmn7::{LineAcc, LineNet};
+
+/// A loaded network: the GMN2/GMN4 view-table net, or a GMN7 baked line net.
+pub enum Model {
+    Mix(Net),
+    Line(LineNet),
+}
+
+impl Model {
+    /// Parse a network file of any supported format.
+    pub fn parse(b: &[u8]) -> Result<Model, String> {
+        if b.starts_with(gmn7::MAGIC) {
+            return LineNet::parse(b).map(Model::Line);
+        }
+        Net::parse(b).map(Model::Mix)
+    }
+
+    /// Eval units per logit.
+    pub fn scale(&self) -> f32 {
+        match self {
+            Model::Mix(n) => n.scale,
+            Model::Line(n) => n.scale,
+        }
+    }
+
+    /// Fresh per-board state for this network, on a board with padded contents `cells`.
+    pub fn new_state(&self, cells: &[u8; crate::board::SIZE]) -> NnState {
+        match self {
+            Model::Mix(_) => {
+                let mut acc = Acc::new(crate::board::SIZE);
+                for p in crate::board::all_positions() {
+                    acc.mark(p as usize);
+                }
+                NnState::Mix(acc)
+            }
+            Model::Line(n) => NnState::Line(Box::new(LineAcc::new(n.d(), cells))),
+        }
+    }
+}
+
+/// Per-board incremental state of the learned evaluation.
+#[derive(Clone)]
+pub enum NnState {
+    Mix(Acc),
+    Line(Box<LineAcc>),
+}
+
+static NET: OnceLock<Option<Model>> = OnceLock::new();
+static ALT_NET: OnceLock<Option<Model>> = OnceLock::new();
 
 /// The network built into the executable (`nets/small-nn.bin`).
 static EMBEDDED: &[u8] = include_bytes!("../nets/small-nn.bin");
 
 /// The network from `GOMOKU_NN` if set, else the built-in one. Parsed on
 /// first use, so the default (handcrafted) engine never pays for it.
-pub fn net() -> Option<&'static Net> {
+pub fn model() -> Option<&'static Model> {
     NET.get_or_init(|| {
         let (name, parsed) = match std::env::var("GOMOKU_NN") {
             Ok(path) => {
-                let r = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| Net::parse(&b));
+                let r = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| Model::parse(&b));
                 (format!("GOMOKU_NN={path}"), r)
             }
-            Err(_) => ("built-in network".to_string(), Net::parse(EMBEDDED)),
+            Err(_) => ("built-in network".to_string(), Net::parse(EMBEDDED).map(Model::Mix)),
         };
         parsed.map_err(|e| eprintln!("{name}: {e}")).ok()
     })
@@ -145,13 +199,13 @@ pub fn net() -> Option<&'static Net> {
 
 /// Alternate learned evaluation loaded from `GOMOKU_NN_ALT` (for head-to-head
 /// arena comparisons of two networks in one process, `nn_alt=1`).
-pub fn alt_net() -> Option<&'static Net> {
+pub fn alt_model() -> Option<&'static Model> {
     ALT_NET
         .get_or_init(|| {
             let path = std::env::var("GOMOKU_NN_ALT").ok()?;
             std::fs::read(&path)
                 .map_err(|e| e.to_string())
-                .and_then(|b| Net::parse(&b))
+                .and_then(|b| Model::parse(&b))
                 .map_err(|e| eprintln!("GOMOKU_NN_ALT={path}: {e}"))
                 .ok()
         })
@@ -160,11 +214,19 @@ pub fn alt_net() -> Option<&'static Net> {
 
 /// Primary (`alt = false`) or alternate (`alt = true`) learned evaluation.
 #[inline(always)]
-pub fn net_by(alt: bool) -> Option<&'static Net> {
+pub fn model_by(alt: bool) -> Option<&'static Model> {
     if alt {
-        alt_net()
+        alt_model()
     } else {
-        net()
+        model()
+    }
+}
+
+/// The primary network when it is a GMN2/GMN4 one.
+pub fn net() -> Option<&'static Net> {
+    match model()? {
+        Model::Mix(n) => Some(n),
+        Model::Line(_) => None,
     }
 }
 
@@ -203,7 +265,7 @@ fn view_tables() -> &'static [Vec<u16>; 2] {
 /// Install a network directly (tests, tools). Returns false if one was
 /// already loaded.
 pub fn install(net: Net) -> bool {
-    NET.set(Some(net)).is_ok()
+    NET.set(Some(Model::Mix(net))).is_ok()
 }
 
 impl Net {

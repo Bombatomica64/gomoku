@@ -609,11 +609,11 @@ impl Searcher {
         let me = self.board.side as usize;
         #[cfg(feature = "stats")]
         let t0 = Instant::now();
-        let net = crate::nn::net_by(self.params.nn_alt)?;
-        let logit = self.board.nn_logit_with(net, me)?;
+        let model = crate::nn::model_by(self.params.nn_alt)?;
+        let logit = self.board.nn_logit_with(model, me)?;
         crate::stat!(crate::stats::EVAL_NN, 1);
         crate::stat!(crate::stats::NN_REFRESH_NS, t0.elapsed().as_nanos());
-        Some(((logit * net.scale) as i32).clamp(-30000, 30000))
+        Some(((logit * model.scale()) as i32).clamp(-30000, 30000))
     }
 
     /// Handcrafted evaluation (side to move).

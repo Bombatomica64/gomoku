@@ -314,7 +314,7 @@ pub fn dump_nn(paths: &[String], out: &str, policy: bool, filter_blunders: bool)
     };
     // With a network named by GOMOKU_NN, also write its logit for each record
     // to `<out>.eval` (f32 LE), to check the trainer computes the same thing.
-    let net = std::env::var_os("GOMOKU_NN").and_then(|_| crate::nn::net());
+    let net = std::env::var_os("GOMOKU_NN").and_then(|_| crate::nn::model());
     let mut evals = net.and_then(|_| std::fs::File::create(format!("{out}.eval")).ok()).map(std::io::BufWriter::new);
     let mut s = Searcher::new(Board::new(Rules::SUBJECT), Params { tt_bits: 1, nn: net.is_some(), ..Params::default() });
     let (mut games, mut n, mut blunders) = (0u32, 0usize, 0usize);
@@ -373,8 +373,7 @@ pub fn dump_nn(paths: &[String], out: &str, policy: bool, filter_blunders: bool)
                             rec.push((quiet as u8) | ((blunder as u8) << 1));
                         }
                         let _ = w.write_all(&rec);
-                        if let (Some(ev), Some(net), Some(pool)) = (evals.as_mut(), net, s.board.nn_pool(b.side as usize)) {
-                            let x = net.head(&pool, cm, co);
+                        if let (Some(ev), Some(x)) = (evals.as_mut(), s.board.nn_logit(b.side as usize)) {
                             let _ = ev.write_all(&x.to_le_bytes());
                         }
                         n += 1;
