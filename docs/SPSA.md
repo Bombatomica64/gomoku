@@ -147,7 +147,15 @@ amount of search (and at 2× the tuning budget, closer to real play). The
 timed test is the real-conditions check: it includes any speed cost (a wider
 beam costs nodes per depth) and multi-threading.
 
-## 5. Reproduce
+## 5. Adopted
+
+Approved by Lorenzo on 2026-12-09: the tuned set is the default in
+`Params::default()` (`src/search.rs`), so the GUI and every CLI mode use it.
+Checked: a fixed-depth `--bench` with the new defaults gives the same moves and
+node counts as the previous binary given the tuned set explicitly;
+`cargo test --release` passes (64 tests).
+
+## 6. Reproduce
 
 ```sh
 cargo build --release
