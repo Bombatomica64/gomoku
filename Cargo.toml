@@ -11,11 +11,13 @@ name = "Gomoku"
 path = "src/main.rs"
 
 [features]
+default = ["gui"]
+gui = ["dep:gpui-kit"]
 # Profiling counters (src/stats.rs); off in normal builds.
 stats = []
 
 [dependencies]
-gpui-kit = "0.12"
+gpui-kit = { version = "0.12", optional = true }
 
 [dev-dependencies]
 # Headless window harness for the GUI smoke test.
