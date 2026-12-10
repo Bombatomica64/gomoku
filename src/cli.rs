@@ -203,11 +203,16 @@ pub fn selfplay(games: usize, time_ms: u64, rules: Rules, verbose: bool) {
     );
 }
 
-/// Gomocup protocol (freestyle rules, 0-based "x,y" coordinates).
-pub fn pbrain(rules: Rules) {
+/// Gomocup protocol (0-based "x,y" coordinates) under `rules`; `spec`
+/// overrides search parameters as in `--arena` (e.g. "threads=4").
+pub fn pbrain(rules: Rules, spec: &str) {
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
     let mut params = Params::default();
+    if let Err(e) = params.apply(spec) {
+        eprintln!("{e}");
+        return;
+    }
     let mut board = Board::new(rules);
     let mut searcher: Option<Searcher> = None;
     let mut board_mode: Vec<(usize, usize, u8)> = Vec::new();

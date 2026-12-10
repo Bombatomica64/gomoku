@@ -26,7 +26,9 @@ xcb and fontconfig development packages.
 | `./Gomoku --bench [--time 450] [--p threads=4]` | Searches 4 fixed positions and prints depth, nodes, time and the principal variation for each |
 | `./Gomoku --selfplay --games 4 [-v]` | Plays the engine against itself |
 | `./Gomoku --arena --a "<params>" --b "<params>" --pairs 100 --time 150 --jobs 8` | A/B match between two parameter sets under the subject rules. Each opening is played twice with colours swapped. Prints the score and an Elo estimate. |
-| `./Gomoku --pbrain [--freestyle]` | Gomocup protocol, for playing other engines through `tools/match.py` |
+| `./Gomoku --pbrain [--freestyle] [--p threads=4]` | Gomocup protocol, for playing other engines through `tools/match.py` or `tools/ladder` |
+| `./Gomoku --referee --black "<cmd>" --white "<cmd>" --opening "9,9 10,10 8,9" --time 500` | Referees one game between two pbrain engines under the subject rules (or `--freestyle`) and prints the result |
+| `./Gomoku --openings 20 [--seed 7]` | Prints random capture-free openings for `--referee` |
 
 Parameter strings override fields of `search::Params`, for example
 `"cap_w.2=700,tempo=60,threads=4,lmr=0"`.
@@ -40,6 +42,7 @@ Parameter strings override fields of `search::Params`, for example
 - `src/gui/`: GPUI Kit interface
 - `docs/AI.md`: how the search and the heuristic work (the defense notes)
 - `tools/match.py`: match runner for Gomocup engines (freestyle rules)
+- `src/referee.rs`, `tools/ladder/ladder.py`: Elo ladder against other engines under the subject rules, every move judged by our rules code
 
 ## Strength
 
