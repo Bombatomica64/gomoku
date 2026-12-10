@@ -102,6 +102,17 @@ with 4 threads at 500 ms per move, one game at a time on an i7-1165G7 laptop.
 Our engine scored 15/40 against each Rapfi version. Our search and
 evaluation are built for capture rules, so this measures pattern play only.
 
+This understates the gap. These random openings favour Black heavily:
+Black won 30 of the 40 games between the two Rapfi versions, and we won 23
+of our 40 games as Black but 7 of 40 as White. The two Rapfi versions also
+come out only 22/40 apart. Balanced openings and longer time controls would
+separate the engines more.
+
+With the learned evaluation (`--p threads=4,nn=1`, same openings), our engine
+scored worse: 13/40 against Rapfi NNUE and 12/40 against classical Rapfi
+(31.2%, -48 [-171, 71] against the handcrafted run). The network was trained
+only on capture-rule games.
+
 ## Reproducing
 
 The adapters live outside the repo, in `~/scratch/gomoku-ladder/engines/<name>`,
