@@ -68,6 +68,22 @@ than `B4`. A/B against the previous rules, judged under the new rules,
 Part of the gain is the old engine's blind spot: it never plays four-three and
 doesn't expect its opponent to.
 
+## Freestyle, against Rapfi
+
+Freestyle rules (five or more wins, no captures, no double-three ban),
+against [Rapfi](https://github.com/dhbloo/rapfi), one of the top Gomocup
+engines. 120 games: 20 openings x 2 colours for each pair. Every engine ran
+with 4 threads at 500 ms per move, one game at a time on an i7-1165G7 laptop.
+
+| # | Engine | Elo vs ours | 95% CI | Score |
+|---|---|---|---|---|
+| 1 | Rapfi, NNUE (mix9svq) | +100 | [9, 189] | 58.8% |
+| 2 | Rapfi, classical eval | +76 | [-13, 155] | 53.8% |
+| 3 | ours (`5a62864`, `--freestyle`) | 0 | | 37.5% |
+
+Our engine scored 15/40 against each Rapfi version. Our search and
+evaluation are built for capture rules, so this measures pattern play only.
+
 ## Reproducing
 
 The adapters live outside the repo, in `~/scratch/gomoku-ladder/engines/<name>`,
