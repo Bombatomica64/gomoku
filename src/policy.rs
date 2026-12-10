@@ -1,0 +1,209 @@
+//! Learned move ordering (`pol=K`): a linear policy made only of table lookups,
+//! after pierrelgol's Zig engine.
+//!
+//! A candidate cell's score approximates, in 1/256 nats, the log-probability
+//! that the engine plays it. It is the sum of:
+//! - one entry per direction for the cell's line key (the 8 neighbours, the
+//!   same keys the pattern tables use), seen from the side to move and folded
+//!   with its mirror image, so `XX.` and `.XX` share a weight;
+//! - one entry for the pair (our combined pattern, the opponent's) at the cell;
+//! - three entries for captures: pairs this move captures, pairs the opponent
+//!   could capture by playing here, and capture threats it makes, each crossed
+//!   with the pairs already captured.
+//!
+//! Features come from [`features`], which `--dumppol` also writes for the
+//! trainer (`tools/nn/policy.py`), so training and search see the same thing.
+
+use std::sync::OnceLock;
+
+use crate::board::{Board, Pos};
+use crate::pattern::NP4;
+
+pub const LINE: usize = 1 << 16;
+pub const COMBO: usize = NP4 * NP4;
+pub const CAP: usize = 4 * 6;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Feat {
+    pub keys: [u16; 4],
+    pub combo: u16,
+    pub mycap: u8,
+    pub opcap: u8,
+    pub thr: u8,
+}
+
+/// Line key from the side to move's point of view (own stones = 1, opponent's
+/// = 2), folded with its mirror image.
+#[inline]
+fn rel_key(key: u16, white: bool) -> u16 {
+    let mut k = key;
+    if white {
+        // Swap 1 and 2 in every 2-bit slot; 0 (empty) and 3 (wall) stay.
+        let lo = k & 0x5555;
+        let hi = (k >> 1) & 0x5555;
+        let swap = lo ^ hi; // slots holding 1 or 2
+        k ^= swap | (swap << 1);
+    }
+    let mut m = 0u16;
+    for s in 0..8 {
+        m |= ((k >> (2 * s)) & 3) << (2 * (7 - s));
+    }
+    k.min(m)
+}
+
+#[inline]
+fn cap_index(count: usize, captured: u8) -> u8 {
+    (count.min(3) * 6 + (captured as usize).min(5)) as u8
+}
+
+/// Features of empty cell `c` for the side to move. `my_caps` / `op_caps`
+/// list the cells where each side captures (once per pair), `my_threats` the
+/// cells where the side to move makes a capture threat (`Board::capture_scan`).
+pub fn features(b: &Board, c: Pos, my_caps: &[Pos], op_caps: &[Pos], my_threats: &[Pos]) -> Feat {
+    let me = b.side as usize;
+    let op = 1 - me;
+    let white = me == 1;
+    let ci = c as usize;
+    let mut keys = [0u16; 4];
+    for (d, k) in keys.iter_mut().enumerate() {
+        *k = rel_key(b.key(c, d), white);
+    }
+    let n_my = my_caps.iter().filter(|&&x| x == c).count();
+    let n_op = op_caps.iter().filter(|&&x| x == c).count();
+    let n_thr = my_threats.iter().filter(|&&x| x == c).count();
+    Feat {
+        keys,
+        combo: (b.p4[me][ci] as usize * NP4 + b.p4[op][ci] as usize) as u16,
+        mycap: cap_index(n_my, b.captures[me]),
+        opcap: cap_index(n_op, b.captures[op]),
+        thr: cap_index(n_thr, b.captures[me]),
+    }
+}
+
+pub struct Policy {
+    line: Vec<i16>,
+    /// `line` expanded over raw board keys, per side to move (no colour swap
+    /// or mirror folding at search time).
+    raw: [Vec<i16>; 2],
+    combo: [i32; COMBO],
+    mycap: [i32; CAP],
+    opcap: [i32; CAP],
+    thr: [i32; CAP],
+}
+
+impl Policy {
+    #[inline]
+    pub fn score(&self, f: &Feat) -> i32 {
+        let mut s = self.combo[f.combo as usize]
+            + self.mycap[f.mycap as usize]
+            + self.opcap[f.opcap as usize]
+            + self.thr[f.thr as usize];
+        for &k in &f.keys {
+            s += self.line[k as usize] as i32;
+        }
+        s
+    }
+
+    /// Score of empty cell `c` for the side to move, from the board alone
+    /// (same value as `score(&features(..))`).
+    #[inline]
+    pub fn score_at(&self, b: &Board, c: Pos, my_caps: &[Pos], op_caps: &[Pos], my_threats: &[Pos]) -> i32 {
+        let me = b.side as usize;
+        let op = 1 - me;
+        let ci = c as usize;
+        let raw = &self.raw[me];
+        let mut s = self.combo[b.p4[me][ci] as usize * NP4 + b.p4[op][ci] as usize];
+        for d in 0..4 {
+            s += raw[b.key(c, d) as usize] as i32;
+        }
+        if b.rules.captures {
+            let n_my = my_caps.iter().filter(|&&x| x == c).count();
+            let n_op = op_caps.iter().filter(|&&x| x == c).count();
+            let n_thr = my_threats.iter().filter(|&&x| x == c).count();
+            s += self.mycap[cap_index(n_my, b.captures[me]) as usize]
+                + self.opcap[cap_index(n_op, b.captures[op]) as usize]
+                + self.thr[cap_index(n_thr, b.captures[me]) as usize];
+        }
+        s
+    }
+
+    /// File format: `GPL1`, then little-endian i16 line[LINE], i32 combo[COMBO],
+    /// i32 mycap[CAP], i32 opcap[CAP], i32 thr[CAP].
+    pub fn parse(data: &[u8]) -> Option<Policy> {
+        let want = 4 + 2 * LINE + 4 * (COMBO + 3 * CAP);
+        if data.len() != want || &data[..4] != b"GPL1" {
+            return None;
+        }
+        let mut off = 4;
+        let line: Vec<i16> = (0..LINE)
+            .map(|i| i16::from_le_bytes([data[off + 2 * i], data[off + 2 * i + 1]]))
+            .collect();
+        let raw = [false, true].map(|white| (0..LINE).map(|k| line[rel_key(k as u16, white) as usize]).collect());
+        off += 2 * LINE;
+        let mut rd = |out: &mut [i32]| {
+            for v in out.iter_mut() {
+                *v = i32::from_le_bytes(data[off..off + 4].try_into().unwrap());
+                off += 4;
+            }
+        };
+        let mut p = Policy { line, raw, combo: [0; COMBO], mycap: [0; CAP], opcap: [0; CAP], thr: [0; CAP] };
+        rd(&mut p.combo);
+        rd(&mut p.mycap);
+        rd(&mut p.opcap);
+        rd(&mut p.thr);
+        Some(p)
+    }
+}
+
+static EMBEDDED: &[u8] = include_bytes!("../nets/policy.bin");
+static POLICY: OnceLock<Option<Policy>> = OnceLock::new();
+
+/// The policy from `GOMOKU_POL` if set, else the built-in one.
+pub fn policy() -> Option<&'static Policy> {
+    POLICY
+        .get_or_init(|| match std::env::var_os("GOMOKU_POL") {
+            Some(path) => std::fs::read(&path).ok().and_then(|d| Policy::parse(&d)),
+            None => Policy::parse(EMBEDDED),
+        })
+        .as_ref()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn score_at_matches_features() {
+        let mut data = b"GPL1".to_vec();
+        for i in 0..LINE {
+            data.extend_from_slice(&((i as i64 * 7919 % 2001 - 1000) as i16).to_le_bytes());
+        }
+        for i in 0..COMBO + 3 * CAP {
+            data.extend_from_slice(&((i as i32 * 37) % 500).to_le_bytes());
+        }
+        let p = Policy::parse(&data).unwrap();
+        let mut b = Board::new(crate::board::Rules::SUBJECT);
+        for &(x, y) in &[(9, 9), (10, 10), (9, 10), (11, 11), (8, 10), (10, 9), (12, 12)] {
+            b.make(crate::board::pos(x, y));
+        }
+        let (mut mc, mut oc, mut th) = (Vec::new(), Vec::new(), Vec::new());
+        b.capture_scan(b.side, Some(&mut mc), Some(&mut th));
+        b.capture_scan(1 - b.side, Some(&mut oc), None);
+        for c in crate::board::all_positions() {
+            if b.at(c) == crate::pattern::EMPTY {
+                assert_eq!(p.score_at(&b, c, &mc, &oc, &th), p.score(&features(&b, c, &mc, &oc, &th)));
+            }
+        }
+    }
+
+    #[test]
+    fn rel_key_swaps_colours_and_folds_mirror() {
+        // own stone at slot 0, opponent at slot 7
+        let k: u16 = 1 | (2 << 14);
+        assert_eq!(rel_key(k, false), rel_key(2 | (1 << 14), true));
+        // mirror of (1 at slot 0) is (1 at slot 7)
+        assert_eq!(rel_key(1, false), rel_key(1 << 14, false));
+        // walls and empties untouched by the colour swap
+        assert_eq!(rel_key(3, true), rel_key(3, false));
+    }
+}

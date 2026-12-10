@@ -35,6 +35,7 @@ fn main() {
             arg_val(&args, "--jobs", 6),
             rules,
             arg_val(&args, "--seed", 1),
+            &arg_val(&args, "--book", String::new()),
         );
     } else if args.iter().any(|a| a == "--gendata") {
         gomoku::tune::gendata(
@@ -63,6 +64,10 @@ fn main() {
         let data: Vec<String> =
             arg_val(&args, "--data", "games.txt".to_string()).split(',').map(str::to_string).collect();
         gomoku::tune::dump_tf2(&data, &arg_val(&args, "--out", "tf2.bin".to_string()));
+    } else if args.iter().any(|a| a == "--dumppol") {
+        let data: Vec<String> =
+            arg_val(&args, "--data", "games.txt".to_string()).split(',').map(str::to_string).collect();
+        gomoku::tune::dump_pol(&data, &arg_val(&args, "--out", "pol.bin".to_string()));
     } else if args.iter().any(|a| a == "--dumpnn") {
         let data: Vec<String> =
             arg_val(&args, "--data", "games.txt".to_string()).split(',').map(str::to_string).collect();
@@ -78,8 +83,58 @@ fn main() {
             arg_val(&args, "--iters", 2000),
             &arg_val(&args, "--out", "tuned.txt".to_string()),
         );
+    } else if args.iter().any(|a| a == "--makebook") {
+        // Random openings, or with --from games.txt[,...] midgame positions
+        // at plies --plies LO-HI (default 12-24), optionally only those where
+        // both sides have captured at least --min-caps pairs.
+        let candidates = arg_val(&args, "--candidates", 1000);
+        let seed = arg_val(&args, "--seed", 1);
+        let from = arg_val(&args, "--from", String::new());
+        let (ops, what) = if from.is_empty() {
+            (gomoku::referee::openings(candidates, rules, seed), format!("random openings (seed {seed})"))
+        } else {
+            let plies = arg_val(&args, "--plies", "12-24".to_string());
+            let (lo, hi) = plies.split_once('-').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))).unwrap_or((12, 24));
+            let min_caps = arg_val(&args, "--min-caps", 0u8);
+            let paths: Vec<String> = from.split(',').map(str::to_string).collect();
+            (
+                gomoku::referee::positions_from_games(&paths, candidates, (lo, hi), min_caps, seed),
+                format!("positions at plies {lo}-{hi} of {from} (min captured pairs {min_caps}, seed {seed})"),
+            )
+        };
+        gomoku::referee::make_book(
+            arg_val(&args, "--makebook", 200),
+            ops,
+            rules,
+            &what,
+            &arg_val(&args, "--p", "nn=1,nodes=500000".to_string()),
+            arg_val(&args, "--jobs", 2),
+            arg_val(&args, "--band", 300),
+        );
+    } else if args.iter().any(|a| a == "--openings") {
+        gomoku::referee::print_openings(arg_val(&args, "--openings", 50), rules, arg_val(&args, "--seed", 1));
+    } else if args.iter().any(|a| a == "--referee") {
+        // One game between two pbrain engines: --black "<cmd>" --white "<cmd>"
+        // [--black-cwd d] [--white-cwd d] --opening "9,9 10,10 8,9" --time 500 [--forfeit 5000]
+        let (b, w) = (arg_val(&args, "--black", String::new()), arg_val(&args, "--white", String::new()));
+        let (bc, wc) = (arg_val(&args, "--black-cwd", String::new()), arg_val(&args, "--white-cwd", String::new()));
+        let Some(opening) = gomoku::referee::parse_moves(&arg_val(&args, "--opening", String::new())) else {
+            eprintln!("--opening: expected \"x,y x,y ...\" with 0 <= x,y < 19");
+            std::process::exit(2);
+        };
+        let time_ms = arg_val(&args, "--time", 500);
+        let cfg = gomoku::referee::Config {
+            cmds: [&b, &w],
+            cwds: [Some(bc.as_str()), Some(wc.as_str())],
+            opening,
+            time_ms,
+            forfeit_ms: arg_val(&args, "--forfeit", time_ms * 10),
+            rules,
+            allow_four_three: args.iter().any(|a| a == "--allow-four-three"),
+        };
+        std::process::exit(gomoku::referee::run(&cfg));
     } else if args.iter().any(|a| a == "--pbrain") {
-        cli::pbrain(rules);
+        cli::pbrain(rules, &arg_val(&args, "--p", String::new()));
     } else {
         #[cfg(feature = "gui")]
         {

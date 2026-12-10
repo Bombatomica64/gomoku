@@ -743,6 +743,19 @@ impl Board {
         self.hash = u.prev_hash;
     }
 
+    /// Pass (null move, for null-move pruning): only the side to move and the
+    /// hash change. Only valid with no pending five; undo with `unmake_null`.
+    pub fn make_null(&mut self) {
+        debug_assert_eq!(self.pending, 0);
+        self.side = 1 - self.side;
+        self.hash ^= zobrist().side;
+    }
+
+    pub fn unmake_null(&mut self) {
+        self.side = 1 - self.side;
+        self.hash ^= zobrist().side;
+    }
+
     pub fn ply(&self) -> usize {
         self.stack.len()
     }
@@ -998,6 +1011,22 @@ mod tests {
         let mut b = Board::new(Rules::SUBJECT);
         play(&mut b, &[(1 + o, 1 + o), (3 + o, 4 + o), (2 + o, 2 + o), (18, 2), (5 + o, 4 + o), (18, 4), (6 + o, 4 + o), (18, 6)]);
         assert!(b.is_legal(pos(4 + o, 4 + o), BLACK));
+    }
+
+    #[test]
+    fn four_three_is_not_a_double_three() {
+        // Column 7: black at y=6,8,10; playing (7,7) makes X X X . X (a broken
+        // four: one more stone at y=5 would also give .XXXX., but a four is not
+        // "an alignment of three stones"). Row 7: (5,7),(6,7) + (7,7) is a free
+        // three. Four-three, legal.
+        let mut b = Board::new(Rules::SUBJECT);
+        play(&mut b, &[(7, 6), (18, 0), (7, 8), (18, 2), (7, 10), (18, 4), (5, 7), (18, 6), (6, 7), (18, 8)]);
+        assert_eq!(b.free_three_count(pos(7, 7), BLACK), 1);
+        assert!(b.is_legal(pos(7, 7), BLACK));
+        // Without the y=10 stone the column is a plain free three: double-three.
+        let mut b = Board::new(Rules::SUBJECT);
+        play(&mut b, &[(7, 6), (18, 0), (7, 8), (18, 2), (0, 18), (18, 4), (5, 7), (18, 6), (6, 7), (18, 8)]);
+        assert!(!b.is_legal(pos(7, 7), BLACK));
     }
 
     #[test]
