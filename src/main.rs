@@ -58,6 +58,10 @@ fn main() {
                 std::process::exit(2);
             }
         }
+    } else if args.iter().any(|a| a == "--dumptf2") {
+        let data: Vec<String> =
+            arg_val(&args, "--data", "games.txt".to_string()).split(',').map(str::to_string).collect();
+        gomoku::tune::dump_tf2(&data, &arg_val(&args, "--out", "tf2.bin".to_string()));
     } else if args.iter().any(|a| a == "--dumpnn") {
         let data: Vec<String> =
             arg_val(&args, "--data", "games.txt".to_string()).split(',').map(str::to_string).collect();

@@ -1568,9 +1568,13 @@ impl Searcher {
         // forced defence against a four).
         self.prior = None;
         if self.params.tf > 0 && self.needs_root_prior() {
-            let net = if self.params.tf_alt { crate::tf::alt_net() } else { crate::tf::net() };
-            if let Some(net) = net {
-                self.prior = Some(Arc::new(net.root_prior(&self.board, self.params.threads.max(1))));
+            if let Some(p) = crate::tf::gpu_root_prior(&self.board, self.params.tf_alt) {
+                self.prior = Some(Arc::new(p));
+            } else {
+                let net = if self.params.tf_alt { crate::tf::alt_net() } else { crate::tf::net() };
+                if let Some(net) = net {
+                    self.prior = Some(Arc::new(net.root_prior(&self.board, self.params.threads.max(1))));
+                }
             }
         }
 
