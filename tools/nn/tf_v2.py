@@ -416,13 +416,22 @@ def cmd_train(args):
     gstep = 0
     best_score = math.inf
     raw_model = model._orig_mod if hasattr(model, "_orig_mod") else model
+    t_train_start = time.time()
+    deadline = (t_train_start + args.max_hours * 3600.0) if args.max_hours > 0 else float("inf")
+    stop_early = False
 
     for ep in range(1, args.epochs + 1):
+        if stop_early:
+            break
         t0 = time.time()
         order = rng.permutation(tr_ids)
         sum_p = sum_v = sum_tot = 0.0
         n_ep = 0
         for step_i in range(0, len(order), args.batch):
+            if time.time() >= deadline:
+                print(f"Reached --max-hours {args.max_hours:.2f}h at ep {ep} step {step_i//args.batch}/{steps_per_ep}; wrapping up.", flush=True)
+                stop_early = True
+                break
             sel = np.sort(order[step_i : step_i + args.batch])
             batch = prepare_batch(shard.fetch(sel), device, True, args.hist_drop, rng)
             lr = lr_at(gstep)
@@ -458,18 +467,28 @@ def cmd_train(args):
                 print(f"  ep {ep} step {step_i//args.batch}/{steps_per_ep} lr={lr:.2e} "
                       f"tot={sum_tot/n_ep:.4f} pol={sum_p/n_ep:.4f} val={sum_v/n_ep:.4f} "
                       f"({n_ep/max(dt,1e-3):.0f} pos/s, {dt:.0f}s)", flush=True)
+            if args.val_every and (gstep % args.val_every == 0):
+                m = evaluate(ema, shard, va_ids, args, device, amp_dtype)
+                comb = m["policy"] + 1.5 * m["quiet_res_bce"]
+                print(f"  [mid-val gstep {gstep}] EMA val pol={m['policy']:.4f} top1={100*m['top1']:.2f}% "
+                      f"opp={m['opp']:.4f} quiet_res_BCE={m['quiet_res_bce']:.5f} aux={m['aux']:.4f}", flush=True)
+                if comb < best_score:
+                    best_score = comb
+                    save_ckpt(args.out, model, ema_model=ema, scale=args.scale, meta={"epoch": ep, "gstep": gstep, "val": m})
+                    print(f"    -> saved best checkpoint to {args.out}", flush=True)
 
-        m = evaluate(ema, shard, va_ids, args, device, amp_dtype)
-        dt = time.time() - t0
-        comb = m["policy"] + 1.5 * m["quiet_res_bce"]
-        print(f"epoch {ep}/{args.epochs} ({dt:.0f}s): train_pol={sum_p/n_ep:.4f} train_val={sum_v/n_ep:.4f} | "
-              f"EMA val pol={m['policy']:.4f} top1={100*m['top1']:.2f}% opp={m['opp']:.4f} "
-              f"quiet_res_BCE={m['quiet_res_bce']:.5f} aux={m['aux']:.4f}", flush=True)
-        if comb < best_score:
-            best_score = comb
-            save_ckpt(args.out, model, ema_model=ema, scale=args.scale, meta={"epoch": ep, "val": m})
-            print(f"  -> saved best checkpoint to {args.out}", flush=True)
-    print(f"DONE best_comb={best_score:.5f} -> {args.out}", flush=True)
+        if n_ep > 0:
+            m = evaluate(ema, shard, va_ids, args, device, amp_dtype)
+            dt = time.time() - t0
+            comb = m["policy"] + 1.5 * m["quiet_res_bce"]
+            print(f"epoch {ep}/{args.epochs} ({dt:.0f}s): train_pol={sum_p/n_ep:.4f} train_val={sum_v/n_ep:.4f} | "
+                  f"EMA val pol={m['policy']:.4f} top1={100*m['top1']:.2f}% opp={m['opp']:.4f} "
+                  f"quiet_res_BCE={m['quiet_res_bce']:.5f} aux={m['aux']:.4f}", flush=True)
+            if comb < best_score:
+                best_score = comb
+                save_ckpt(args.out, model, ema_model=ema, scale=args.scale, meta={"epoch": ep, "gstep": gstep, "val": m})
+                print(f"  -> saved best checkpoint to {args.out}", flush=True)
+    print(f"DONE best_comb={best_score:.5f} wall={time.time()-t_train_start:.1f}s -> {args.out}", flush=True)
 
 
 @torch.no_grad()
@@ -482,7 +501,7 @@ def cmd_label(args):
     n = len(recs)
     out = np.empty((n, 1), dtype=np.float32)
     t0 = time.time()
-    for i in range(0, n, args.batch):
+    for step_idx, i in enumerate(range(0, n, args.batch), 1):
         ch = recs[i : min(i + args.batch, n)]
         cells = torch.from_numpy(np.ascontiguousarray(ch["cells"]).astype(np.int64)).to(device)
         caps = torch.from_numpy(np.ascontiguousarray(ch["caps"])).to(device)
@@ -490,6 +509,10 @@ def cmd_label(args):
         with torch.autocast("cuda", dtype=amp_dtype, enabled=device.type == "cuda" and amp_dtype is not None):
             _, _, val, _ = model(cells, gvec, None, None)
         out[i : i + len(ch), 0] = torch.sigmoid(val.float()).cpu().numpy()
+        if step_idx % 1000 == 0:
+            done = min(i + args.batch, n)
+            dt = time.time() - t0
+            print(f"  labeled {done}/{n} ({100.0*done/n:.1f}%) at {done/max(dt,1e-3):.0f} pos/s ({dt:.0f}s)", flush=True)
     np.save(args.out, out)
     va = np.nonzero(recs["game"] % 20 == 0)[0]
     p = np.clip(out[va, 0], 1e-6, 1.0 - 1e-6)
@@ -552,6 +575,8 @@ def main():
     pt.add_argument("--hist-drop", type=float, default=0.25)
     pt.add_argument("--max-val", type=int, default=100_000)
     pt.add_argument("--log-every", type=int, default=1000)
+    pt.add_argument("--val-every", type=int, default=0, help="optional mid-epoch validation & checkpoint interval in steps")
+    pt.add_argument("--max-hours", type=float, default=0.0, help="optional hard wall-time cap in hours")
     pt.add_argument("--compile", action=argparse.BooleanOptionalAction, default=True)
     pt.add_argument("--seed", type=int, default=1)
     pt.add_argument("--cpu", action="store_true")
