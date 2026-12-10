@@ -403,6 +403,8 @@ def cmd_train(args):
 
     steps_per_ep = (len(tr_ids) + args.batch - 1) // args.batch
     total_steps = args.epochs * steps_per_ep
+    if args.max_steps and args.max_steps > 0:
+        total_steps = min(total_steps, args.max_steps)
     warmup = max(1, int(0.03 * total_steps))
     scaler = torch.amp.GradScaler("cuda", enabled=(amp_dtype == torch.float16))
 
@@ -428,6 +430,9 @@ def cmd_train(args):
         sum_p = sum_v = sum_tot = 0.0
         n_ep = 0
         for step_i in range(0, len(order), args.batch):
+            if gstep >= total_steps:
+                stop_early = True
+                break
             if time.time() >= deadline:
                 print(f"Reached --max-hours {args.max_hours:.2f}h at ep {ep} step {step_i//args.batch}/{steps_per_ep}; wrapping up.", flush=True)
                 stop_early = True
@@ -497,6 +502,8 @@ def cmd_label(args):
     amp_dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else (torch.float16 if device.type == "cuda" else None)
     model, _ = load_ckpt(args.ckpt, device)
     model.eval()
+    if device.type == "cuda":
+        model = torch.compile(model)
     recs = np.memmap(args.quiet, dtype=NN_REC, mode="r")
     n = len(recs)
     out = np.empty((n, 1), dtype=np.float32)
@@ -576,6 +583,7 @@ def main():
     pt.add_argument("--max-val", type=int, default=100_000)
     pt.add_argument("--log-every", type=int, default=1000)
     pt.add_argument("--val-every", type=int, default=0, help="optional mid-epoch validation & checkpoint interval in steps")
+    pt.add_argument("--max-steps", type=int, default=0, help="optional step budget (also sets cosine LR horizon)")
     pt.add_argument("--max-hours", type=float, default=0.0, help="optional hard wall-time cap in hours")
     pt.add_argument("--compile", action=argparse.BooleanOptionalAction, default=True)
     pt.add_argument("--seed", type=int, default=1)
