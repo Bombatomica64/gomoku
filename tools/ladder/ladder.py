@@ -26,7 +26,9 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-REFEREE = os.path.join(ROOT, "target", "release", "Gomoku")
+# GOMOKU_REFEREE points at a frozen copy of the binary, so a rebuild or
+# `cargo clean` during a long run can't change or remove the referee.
+REFEREE = os.environ.get("GOMOKU_REFEREE") or os.path.join(ROOT, "target", "release", "Gomoku")
 
 
 def load_results(path):
@@ -51,7 +53,10 @@ def play(black, white, opening, args):
            "--opening", opening, "--time", str(args.time), "--forfeit", str(args.forfeit)]
     if args.freestyle:
         cmd.append("--freestyle")
-    p = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True)
+    except OSError as e:
+        return {"result": "?", "reason": f"referee-{e.errno}"}
     line = (p.stdout.strip().splitlines() or ["result=? reason=no-output"])[-1]
     rec = dict(kv.split("=", 1) for kv in line.split() if "=" in kv)
     return rec
