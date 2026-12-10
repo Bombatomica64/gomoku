@@ -230,8 +230,12 @@ fn build() -> Tables {
         let me = p as u8 + 1;
         let mut memo = vec![255u8; 65536];
         for key in 0..=u16::MAX {
-            pattern[p][key as usize] = classify(key, me, &mut memo);
-            free_three[p][key as usize] = is_free_three(key, me);
+            let pat = classify(key, me, &mut memo);
+            pattern[p][key as usize] = pat;
+            // A line that is already a four (`XXX.X`, `XXXX.`) is not "an
+            // alignment of three stones", even when one more stone would make
+            // `.XXXX.`: four-three is not a double-three.
+            free_three[p][key as usize] = pat < B4 && is_free_three(key, me);
         }
     }
     let mut combo = vec![0u8; 10000];
@@ -292,6 +296,8 @@ mod tests {
         assert!(!ft("..ox*x.o."));
         assert!(!ft("##.x*x.##"));
         assert!(!ft("...x*xx..")); // already a four
+        assert!(!ft("..xx*.x..")); // broken four XXX.X: one more stone at the left makes .XXXX., but it's a four
+        assert!(!ft(".x.x*x...")); // broken four X.XXX
         assert!(!ft("....*x..."));
     }
 }

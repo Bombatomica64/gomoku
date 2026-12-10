@@ -73,8 +73,30 @@ fn main() {
             arg_val(&args, "--iters", 2000),
             &arg_val(&args, "--out", "tuned.txt".to_string()),
         );
+    } else if args.iter().any(|a| a == "--openings") {
+        gomoku::referee::print_openings(arg_val(&args, "--openings", 50), rules, arg_val(&args, "--seed", 1));
+    } else if args.iter().any(|a| a == "--referee") {
+        // One game between two pbrain engines: --black "<cmd>" --white "<cmd>"
+        // [--black-cwd d] [--white-cwd d] --opening "9,9 10,10 8,9" --time 500 [--forfeit 5000]
+        let (b, w) = (arg_val(&args, "--black", String::new()), arg_val(&args, "--white", String::new()));
+        let (bc, wc) = (arg_val(&args, "--black-cwd", String::new()), arg_val(&args, "--white-cwd", String::new()));
+        let Some(opening) = gomoku::referee::parse_moves(&arg_val(&args, "--opening", String::new())) else {
+            eprintln!("--opening: expected \"x,y x,y ...\" with 0 <= x,y < 19");
+            std::process::exit(2);
+        };
+        let time_ms = arg_val(&args, "--time", 500);
+        let cfg = gomoku::referee::Config {
+            cmds: [&b, &w],
+            cwds: [Some(bc.as_str()), Some(wc.as_str())],
+            opening,
+            time_ms,
+            forfeit_ms: arg_val(&args, "--forfeit", time_ms * 10),
+            rules,
+            allow_four_three: args.iter().any(|a| a == "--allow-four-three"),
+        };
+        std::process::exit(gomoku::referee::run(&cfg));
     } else if args.iter().any(|a| a == "--pbrain") {
-        cli::pbrain(rules);
+        cli::pbrain(rules, &arg_val(&args, "--p", String::new()));
     } else {
         // GPUI panics when no display server is reachable: report it instead of a backtrace hint.
         if std::panic::catch_unwind(gui::run).is_err() {

@@ -987,6 +987,22 @@ mod tests {
     }
 
     #[test]
+    fn four_three_is_not_a_double_three() {
+        // Column 7: black at y=6,8,10; playing (7,7) makes X X X . X (a broken
+        // four: one more stone at y=5 would also give .XXXX., but a four is not
+        // "an alignment of three stones"). Row 7: (5,7),(6,7) + (7,7) is a free
+        // three. Four-three, legal.
+        let mut b = Board::new(Rules::SUBJECT);
+        play(&mut b, &[(7, 6), (18, 0), (7, 8), (18, 2), (7, 10), (18, 4), (5, 7), (18, 6), (6, 7), (18, 8)]);
+        assert_eq!(b.free_three_count(pos(7, 7), BLACK), 1);
+        assert!(b.is_legal(pos(7, 7), BLACK));
+        // Without the y=10 stone the column is a plain free three: double-three.
+        let mut b = Board::new(Rules::SUBJECT);
+        play(&mut b, &[(7, 6), (18, 0), (7, 8), (18, 2), (0, 18), (18, 4), (5, 7), (18, 6), (6, 7), (18, 8)]);
+        assert!(!b.is_legal(pos(7, 7), BLACK));
+    }
+
+    #[test]
     fn double_three_allowed_when_capturing() {
         // Same double-three shape as above, but the move also captures a white pair.
         let o = 5;

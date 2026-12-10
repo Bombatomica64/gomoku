@@ -18,7 +18,9 @@ improvements) and the heuristic, from scratch.
   (`five_breakable`).
 - **No double-three**: a move that creates two *free threes* at once is
   forbidden, unless it captures. A free three is an alignment of three that can
-  become an open four `.XXXX.` with one more stone (subject appendix). This is
+  become an open four `.XXXX.` with one more stone (subject appendix). A line
+  that is already a four (`XXX.X`, `XXXX.`) is not a three, so four-three is
+  legal; only two threes at once are forbidden. This is
   precomputed for every possible line configuration (see §3), so the check is
   4 table lookups.
 
