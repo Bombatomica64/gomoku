@@ -2,6 +2,7 @@ pub mod board;
 pub mod cli;
 pub mod nn;
 pub mod pattern;
+pub mod policy;
 pub mod referee;
 pub mod search;
 pub mod stats;

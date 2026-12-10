@@ -37,6 +37,24 @@ to our engine; the CI is the 95% bootstrap interval.
 Head to head (20 games each), our engine scored: pierrelgol 10, dogadinm 12,
 cepalle 15, keonwoo 19, charles 18, jaytakahashii 20.
 
+### With the learned evaluation (`nn=1`)
+
+The table above ran `--pbrain` with its defaults, which use the handcrafted
+evaluation; the game itself plays with `nn=1`. A gauntlet of `ours-nn`
+(`6dbbb84`, `--p threads=4,nn=1`) against the top four, 20 openings x 2
+colours each (160 games, same conditions):
+
+| Opponent | ours-nn score |
+|---|---|
+| ours (handcrafted) | 26/40 |
+| pierrelgol | 18/40 (one win is a pierrelgol double-three forfeit) |
+| dogadinm | 30/40 |
+| cepalle | 30/40 |
+
+Fitted over all 580 games, `ours-nn` is first at +65 [-16, 146] over the
+handcrafted engine, pierrelgol +44 [-45, 141]. Its slowest move was 1411 ms
+on the loaded server (still far under the 5 s forfeit).
+
 ### Forfeits and rule differences
 
 - Our first run forfeited every four-three move. In it, 5 of the 8
@@ -83,6 +101,17 @@ with 4 threads at 500 ms per move, one game at a time on an i7-1165G7 laptop.
 
 Our engine scored 15/40 against each Rapfi version. Our search and
 evaluation are built for capture rules, so this measures pattern play only.
+
+This understates the gap. These random openings favour Black heavily:
+Black won 30 of the 40 games between the two Rapfi versions, and we won 23
+of our 40 games as Black but 7 of 40 as White. The two Rapfi versions also
+come out only 22/40 apart. Balanced openings and longer time controls would
+separate the engines more.
+
+With the learned evaluation (`--p threads=4,nn=1`, same openings), our engine
+scored worse: 13/40 against Rapfi NNUE and 12/40 against classical Rapfi
+(31.2%, -48 [-171, 71] against the handcrafted run). The network was trained
+only on capture-rule games.
 
 ## Reproducing
 

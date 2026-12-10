@@ -729,6 +729,19 @@ impl Board {
         self.hash = u.prev_hash;
     }
 
+    /// Pass (null move, for null-move pruning): only the side to move and the
+    /// hash change. Only valid with no pending five; undo with `unmake_null`.
+    pub fn make_null(&mut self) {
+        debug_assert_eq!(self.pending, 0);
+        self.side = 1 - self.side;
+        self.hash ^= zobrist().side;
+    }
+
+    pub fn unmake_null(&mut self) {
+        self.side = 1 - self.side;
+        self.hash ^= zobrist().side;
+    }
+
     pub fn ply(&self) -> usize {
         self.stack.len()
     }

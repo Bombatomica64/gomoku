@@ -47,6 +47,15 @@ def gen_openings(n, seed, freestyle):
     return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout.splitlines()
 
 
+def book_openings(path, n):
+    """The first n openings of a book file (`x,y x,y ...`, `#` comments)."""
+    with open(path) as f:
+        out = [s for s in (line.split("#", 1)[0].strip() for line in f) if s]
+    if len(out) < n:
+        sys.exit(f"{path}: only {len(out)} openings, {n} wanted")
+    return out[:n]
+
+
 def play(black, white, opening, args):
     cmd = [REFEREE, "--referee", "--black", black["cmd"], "--white", white["cmd"],
            "--black-cwd", black.get("cwd", ""), "--white-cwd", white.get("cwd", ""),
@@ -70,7 +79,10 @@ def run(args):
         keep = set(args.only.split(","))
         engines = [e for e in engines if e["name"] in keep]
     by_name = {e["name"]: e for e in engines}
-    openings = gen_openings(args.openings, args.seed, args.freestyle)
+    if args.book:
+        openings = book_openings(args.book, args.openings)
+    else:
+        openings = gen_openings(args.openings, args.seed, args.freestyle)
     done = {(r["black"], r["white"], r["opening"]) for r in load_results(args.results)
             if r.get("result") in ("B", "W", "D") and r.get("time") == args.time}
     tasks = []
@@ -197,6 +209,7 @@ def main():
     r.add_argument("--jobs", type=int, default=3)
     r.add_argument("--gauntlet", help="only pairs including this engine")
     r.add_argument("--only", help="comma-separated engine names to include")
+    r.add_argument("--book", help="take openings from this book file (Gomoku --makebook) instead of --seed")
     r.add_argument("--freestyle", action="store_true")
     r.add_argument("--allow-four-three", action="store_true",
                    help="accept moves our double-three rule forbids only because a 'three' is already a four")

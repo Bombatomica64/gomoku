@@ -397,6 +397,95 @@ pub fn dump_nn(paths: &[String], out: &str, policy: bool, filter_blunders: bool)
     }
 }
 
+/// `--dumppol`: training data for the learned move ordering (`policy.rs`).
+/// For every position of the games where a search score is recorded (the
+/// engine chose the move), from ply 4, with no five on the board or to
+/// complete and no capture win: the features of every legal cell near the
+/// stones and which of them was played. Record: u32 opening key, u16 number
+/// of candidates `n`, u16 index of the move played, then `n` times
+/// `u16 keys[4], u16 combo, u8 mycap, u8 opcap, u8 thr, u8 0` (14 bytes).
+pub fn dump_pol(paths: &[String], out: &str) {
+    let mut w = match std::fs::File::create(out) {
+        Ok(f) => std::io::BufWriter::new(f),
+        Err(e) => {
+            eprintln!("cannot create {out}: {e}");
+            return;
+        }
+    };
+    let (mut games, mut n, mut skipped) = (0u32, 0usize, 0usize);
+    let (mut my_caps, mut op_caps, mut my_threats) = (Vec::new(), Vec::new(), Vec::new());
+    for path in paths {
+        let Ok(f) = std::fs::File::open(path) else {
+            eprintln!("cannot open {path}");
+            continue;
+        };
+        for line in std::io::BufReader::new(f).lines().map_while(Result::ok) {
+            let mut it = line.split_whitespace();
+            if it.next().and_then(|v| v.parse::<f32>().ok()).is_none() {
+                continue;
+            }
+            let moves: Vec<(Pos, bool)> = it
+                .filter_map(|v| {
+                    let mut p = v.split('/');
+                    let m = p.next()?.parse().ok()?;
+                    Some((m, p.next().is_some()))
+                })
+                .collect();
+            games += 1;
+            let opening: Vec<Pos> = moves.iter().take_while(|m| !m.1).map(|m| m.0).collect();
+            let key = opening_key(&opening);
+            let mut b = Board::new(Rules::SUBJECT);
+            for &(m, searched) in &moves {
+                let me = b.side as usize;
+                let op = 1 - me;
+                let forced = b.pending != 0 || !b.five_set[me].is_empty() || !b.five_set[op].is_empty();
+                if searched && b.ply() >= 4 && !forced {
+                    my_caps.clear();
+                    op_caps.clear();
+                    my_threats.clear();
+                    b.capture_scan(b.side, Some(&mut my_caps), Some(&mut my_threats));
+                    b.capture_scan(1 - b.side, Some(&mut op_caps), None);
+                    if !(b.captures[me] >= 4 && !my_caps.is_empty()) {
+                        let mut feats = Vec::with_capacity(96);
+                        let mut label = None;
+                        for c in all_positions() {
+                            if b.at(c) == EMPTY && b.near[c as usize] > 0 && b.is_legal(c, b.side) {
+                                if c == m {
+                                    label = Some(feats.len());
+                                }
+                                feats.push(crate::policy::features(&b, c, &my_caps, &op_caps, &my_threats));
+                            }
+                        }
+                        match label {
+                            Some(l) if feats.len() < u16::MAX as usize => {
+                                let mut rec = Vec::with_capacity(12 + 14 * feats.len());
+                                rec.extend_from_slice(&key.to_le_bytes());
+                                rec.extend_from_slice(&(feats.len() as u16).to_le_bytes());
+                                rec.extend_from_slice(&(l as u16).to_le_bytes());
+                                for f in &feats {
+                                    for k in f.keys {
+                                        rec.extend_from_slice(&k.to_le_bytes());
+                                    }
+                                    rec.extend_from_slice(&f.combo.to_le_bytes());
+                                    rec.extend_from_slice(&[f.mycap, f.opcap, f.thr, 0]);
+                                }
+                                let _ = w.write_all(&rec);
+                                n += 1;
+                            }
+                            _ => skipped += 1,
+                        }
+                    }
+                }
+                if b.make(m) != Status::Ongoing {
+                    break;
+                }
+            }
+        }
+    }
+    let _ = w.flush();
+    eprintln!("{games} games, {n} positions ({skipped} skipped: move not among the candidates) -> {out}");
+}
+
 /// A position ready for regression.
 struct Sample {
     f: [f32; NF],

@@ -34,6 +34,7 @@ fn main() {
             arg_val(&args, "--jobs", 6),
             rules,
             arg_val(&args, "--seed", 1),
+            &arg_val(&args, "--book", String::new()),
         );
     } else if args.iter().any(|a| a == "--gendata") {
         gomoku::tune::gendata(
@@ -58,6 +59,10 @@ fn main() {
                 std::process::exit(2);
             }
         }
+    } else if args.iter().any(|a| a == "--dumppol") {
+        let data: Vec<String> =
+            arg_val(&args, "--data", "games.txt".to_string()).split(',').map(str::to_string).collect();
+        gomoku::tune::dump_pol(&data, &arg_val(&args, "--out", "pol.bin".to_string()));
     } else if args.iter().any(|a| a == "--dumpnn") {
         let data: Vec<String> =
             arg_val(&args, "--data", "games.txt".to_string()).split(',').map(str::to_string).collect();
@@ -72,6 +77,16 @@ fn main() {
             &arg_val(&args, "--p", String::new()),
             arg_val(&args, "--iters", 2000),
             &arg_val(&args, "--out", "tuned.txt".to_string()),
+        );
+    } else if args.iter().any(|a| a == "--makebook") {
+        gomoku::referee::make_book(
+            arg_val(&args, "--makebook", 200),
+            arg_val(&args, "--candidates", 1000),
+            rules,
+            arg_val(&args, "--seed", 1),
+            &arg_val(&args, "--p", "nn=1,nodes=500000".to_string()),
+            arg_val(&args, "--jobs", 2),
+            arg_val(&args, "--band", 300),
         );
     } else if args.iter().any(|a| a == "--openings") {
         gomoku::referee::print_openings(arg_val(&args, "--openings", 50), rules, arg_val(&args, "--seed", 1));

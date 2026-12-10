@@ -310,8 +310,10 @@ pub fn pbrain(rules: Rules, spec: &str) {
 }
 
 /// A/B match between two parameter sets under the given rules.
-/// Every random opening is played twice with colours swapped.
-pub fn arena(a_spec: &str, b_spec: &str, pairs: usize, time_ms: u64, jobs: usize, rules: Rules, seed: u64) {
+/// Every opening is played twice with colours swapped. Openings are random
+/// (from `seed`), or taken from an opening book file (`book`, see
+/// `referee::load_book`) starting at entry `seed - 1`.
+pub fn arena(a_spec: &str, b_spec: &str, pairs: usize, time_ms: u64, jobs: usize, rules: Rules, seed: u64, book: &str) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     let mut pa = Params::default();
@@ -336,6 +338,26 @@ pub fn arena(a_spec: &str, b_spec: &str, pairs: usize, time_ms: u64, jobs: usize
     // as for self-play: with fewer stones there are so few openings that the
     // near-deterministic engines replay the same games.
     let mut openings = Vec::new();
+    if !book.is_empty() {
+        // Book openings in file order, starting at entry `seed - 1`, wrapping.
+        match crate::referee::load_book(book) {
+            Ok(b) if !b.is_empty() => {
+                let start = (seed.max(1) - 1) as usize;
+                openings = (0..pairs).map(|i| b[(start + i) % b.len()].clone()).collect();
+                if pairs > b.len() {
+                    eprintln!("warning: {pairs} pairs but only {} book openings; some repeat", b.len());
+                }
+            }
+            Ok(_) => {
+                eprintln!("{book}: empty book");
+                return;
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                return;
+            }
+        }
+    }
     let mut seen = std::collections::HashSet::new();
     while openings.len() < pairs {
         let mut b = Board::new(rules);
