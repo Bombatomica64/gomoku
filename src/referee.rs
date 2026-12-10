@@ -106,6 +106,22 @@ pub struct Config<'a> {
     /// A move slower than this loses the game.
     pub forfeit_ms: u64,
     pub rules: Rules,
+    /// Accept a move that our double-three rule forbids only because one of
+    /// its "free threes" is already a four (`XXX.X`): most engines allow
+    /// four-three, so a strict referee would forfeit their winning moves.
+    pub allow_four_three: bool,
+}
+
+/// Double-three test that ignores lines which are already fours.
+fn double_three_without_fours(board: &Board, s: Pos, player: u8) -> bool {
+    let t = crate::pattern::tables();
+    let threes = (0..4)
+        .filter(|&d| {
+            let k = board.key(s, d) as usize;
+            t.free_three[player as usize][k] && t.pattern[player as usize][k] < crate::pattern::B4
+        })
+        .count();
+    threes >= 2 && !board.captures_at(s, player)
 }
 
 /// Parses "9,9 10,10 8,9" (0-based x,y) into positions.
@@ -155,6 +171,7 @@ pub fn run(cfg: &Config) -> i32 {
         e.send("INFO rule 0");
     }
     let mut started = [false, false];
+    let mut four_threes = 0;
     let mut times: [Vec<u64>; 2] = [Vec::new(), Vec::new()];
     let limit = Duration::from_millis(cfg.forfeit_ms);
     let (result, reason) = loop {
@@ -183,7 +200,17 @@ pub fn run(cfg: &Config) -> i32 {
             Reply::Died => break (Some(1 - side), "crash".to_string()),
         };
         times[side as usize].push(ms);
-        if x >= N || y >= N || !board.is_legal(pos(x, y), side) {
+        let four_three = cfg.allow_four_three
+            && x < N
+            && y < N
+            && board.at(pos(x, y)) == 0
+            && board.opening_allows(pos(x, y))
+            && board.is_double_three(pos(x, y), side)
+            && !double_three_without_fours(&board, pos(x, y), side);
+        if four_three {
+            four_threes += 1;
+        }
+        if x >= N || y >= N || (!board.is_legal(pos(x, y), side) && !four_three) {
             let why = if x < N && y < N && board.at(pos(x, y)) == 0 { "forbidden" } else { "occupied" };
             break (Some(1 - side), format!("illegal-{why}-{x},{y}"));
         }
@@ -206,10 +233,11 @@ pub fn run(cfg: &Config) -> i32 {
         format!("{x},{y}")
     }).collect();
     println!(
-        "result={} reason={} plies={} ms_b={} ms_w={} moves={}",
+        "result={} reason={} plies={} four_threes={} ms_b={} ms_w={} moves={}",
         result.map_or("D", side_name),
         reason,
         board.ply(),
+        four_threes,
         stat(&times[0]),
         stat(&times[1]),
         moves.join(";")

@@ -92,6 +92,7 @@ fn main() {
             time_ms,
             forfeit_ms: arg_val(&args, "--forfeit", time_ms * 10),
             rules,
+            allow_four_three: args.iter().any(|a| a == "--allow-four-three"),
         };
         std::process::exit(gomoku::referee::run(&cfg));
     } else if args.iter().any(|a| a == "--pbrain") {

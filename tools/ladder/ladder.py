@@ -53,6 +53,8 @@ def play(black, white, opening, args):
            "--opening", opening, "--time", str(args.time), "--forfeit", str(args.forfeit)]
     if args.freestyle:
         cmd.append("--freestyle")
+    if args.allow_four_three:
+        cmd.append("--allow-four-three")
     try:
         p = subprocess.run(cmd, capture_output=True, text=True)
     except OSError as e:
@@ -196,6 +198,8 @@ def main():
     r.add_argument("--gauntlet", help="only pairs including this engine")
     r.add_argument("--only", help="comma-separated engine names to include")
     r.add_argument("--freestyle", action="store_true")
+    r.add_argument("--allow-four-three", action="store_true",
+                   help="accept moves our double-three rule forbids only because a 'three' is already a four")
     t = sub.add_parser("table")
     t.add_argument("--results", required=True)
     for p in (r, t):
