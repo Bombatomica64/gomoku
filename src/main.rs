@@ -79,11 +79,29 @@ fn main() {
             &arg_val(&args, "--out", "tuned.txt".to_string()),
         );
     } else if args.iter().any(|a| a == "--makebook") {
+        // Random openings, or with --from games.txt[,...] midgame positions
+        // at plies --plies LO-HI (default 12-24), optionally only those where
+        // both sides have captured at least --min-caps pairs.
+        let candidates = arg_val(&args, "--candidates", 1000);
+        let seed = arg_val(&args, "--seed", 1);
+        let from = arg_val(&args, "--from", String::new());
+        let (ops, what) = if from.is_empty() {
+            (gomoku::referee::openings(candidates, rules, seed), format!("random openings (seed {seed})"))
+        } else {
+            let plies = arg_val(&args, "--plies", "12-24".to_string());
+            let (lo, hi) = plies.split_once('-').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))).unwrap_or((12, 24));
+            let min_caps = arg_val(&args, "--min-caps", 0u8);
+            let paths: Vec<String> = from.split(',').map(str::to_string).collect();
+            (
+                gomoku::referee::positions_from_games(&paths, candidates, (lo, hi), min_caps, seed),
+                format!("positions at plies {lo}-{hi} of {from} (min captured pairs {min_caps}, seed {seed})"),
+            )
+        };
         gomoku::referee::make_book(
             arg_val(&args, "--makebook", 200),
-            arg_val(&args, "--candidates", 1000),
+            ops,
             rules,
-            arg_val(&args, "--seed", 1),
+            &what,
             &arg_val(&args, "--p", "nn=1,nodes=500000".to_string()),
             arg_val(&args, "--jobs", 2),
             arg_val(&args, "--band", 300),

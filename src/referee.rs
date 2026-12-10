@@ -303,12 +303,68 @@ pub fn load_book(path: &str) -> Result<Vec<Vec<Pos>>, String> {
     Ok(out)
 }
 
-/// `--makebook`: a balanced opening book. Scores `candidates` openings from
-/// [`openings`] with a search of `spec` (e.g. a fixed node budget, one
-/// thread), from the side to move's point of view, and prints, in generation
+/// Positions for a midgame book: from each game of `paths` (`--gendata`
+/// format), one position at a random ply in `plies`, reached by the game's
+/// own moves, with no five on the board or to complete, no five pending and
+/// no capture win available. With `min_caps` > 0, only positions where both
+/// sides have captured at least that many pairs. At most `count` positions.
+pub fn positions_from_games(paths: &[String], count: usize, plies: (usize, usize), min_caps: u8, seed: u64) -> Vec<Vec<Pos>> {
+    let mut r = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut rnd = move || {
+        r ^= r << 13;
+        r ^= r >> 7;
+        r ^= r << 17;
+        r
+    };
+    let mut out = Vec::new();
+    let mut caps = Vec::new();
+    for path in paths {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            eprintln!("cannot open {path}");
+            continue;
+        };
+        for line in text.lines() {
+            if out.len() >= count {
+                return out;
+            }
+            let moves: Vec<Pos> =
+                line.split_whitespace().skip(1).filter_map(|v| v.split('/').next()?.parse().ok()).collect();
+            let mut b = Board::new(Rules::SUBJECT);
+            let mut eligible = Vec::new();
+            for (i, &m) in moves.iter().enumerate() {
+                if i >= plies.0 && i <= plies.1 {
+                    let (me, op) = (b.side as usize, 1 - b.side as usize);
+                    caps.clear();
+                    b.capture_moves(b.side, &mut caps);
+                    let quiet = b.pending == 0
+                        && b.five_set[me].is_empty()
+                        && b.five_set[op].is_empty()
+                        && !(b.captures[me] >= 4 && !caps.is_empty());
+                    if quiet && b.captures[0] >= min_caps && b.captures[1] >= min_caps {
+                        eligible.push(i);
+                    }
+                }
+                if i >= plies.1 || b.make(m) != Status::Ongoing {
+                    break;
+                }
+            }
+            if !eligible.is_empty() {
+                let i = eligible[(rnd() % eligible.len() as u64) as usize];
+                out.push(moves[..i].to_vec());
+            }
+        }
+    }
+    out
+}
+
+/// `--makebook`: a balanced book. Scores the candidate positions `ops`
+/// (random openings from [`openings`], or midgame positions from
+/// [`positions_from_games`]) with a search of `spec` (e.g. a fixed node
+/// budget, one thread), from the side to move's point of view, and prints, in
 /// order, the first `count` whose |score| is at most `band`, each followed by
-/// `# score`. A histogram of all scores goes to stderr.
-pub fn make_book(count: usize, candidates: usize, rules: Rules, seed: u64, spec: &str, jobs: usize, band: i32) {
+/// `# score caps=<Black pairs>/<White pairs>`. A histogram of all scores goes
+/// to stderr.
+pub fn make_book(count: usize, ops: Vec<Vec<Pos>>, rules: Rules, what: &str, spec: &str, jobs: usize, band: i32) {
     use crate::search::{Params, Searcher};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
@@ -317,8 +373,9 @@ pub fn make_book(count: usize, candidates: usize, rules: Rules, seed: u64, spec:
         eprintln!("{e}");
         return;
     }
-    let ops = openings(candidates, rules, seed);
+    let candidates = ops.len();
     let scores = Mutex::new(vec![None::<i32>; ops.len()]);
+    let caps = Mutex::new(vec![[0u8; 2]; ops.len()]);
     let next = AtomicUsize::new(0);
     std::thread::scope(|sc| {
         for _ in 0..jobs.max(1) {
@@ -331,6 +388,7 @@ pub fn make_book(count: usize, candidates: usize, rules: Rules, seed: u64, spec:
                 for &m in &ops[i] {
                     b.make(m);
                 }
+                caps.lock().unwrap()[i] = b.captures;
                 let mut s = Searcher::new(b, params.clone());
                 let r = s.search(|_| {});
                 scores.lock().unwrap()[i] = Some(r.score);
@@ -348,10 +406,11 @@ pub fn make_book(count: usize, candidates: usize, rules: Rules, seed: u64, spec:
     }
     eprintln!("|score| <= {:?}: {:?} of {}", edges, hist, scores.len());
     let mut kept = 0;
-    println!("# balanced book: {count} of {candidates} openings (seed {seed}) with |score| <= {band}, search \"{spec}\"");
-    for (o, &v) in ops.iter().zip(&scores) {
+    let caps = caps.into_inner().unwrap();
+    println!("# balanced book: up to {count} of {candidates} {what} with |score| <= {band}, search \"{spec}\"");
+    for ((o, &v), c) in ops.iter().zip(&scores).zip(&caps) {
         if kept < count && v.abs() <= band {
-            println!("{}  # {v}", opening_str(o));
+            println!("{}  # {v} caps={}/{}", opening_str(o), c[0], c[1]);
             kept += 1;
         }
     }

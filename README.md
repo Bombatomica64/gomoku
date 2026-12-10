@@ -29,7 +29,7 @@ xcb and fontconfig development packages.
 | `./Gomoku --pbrain [--freestyle] [--p threads=4]` | Gomocup protocol, for playing other engines through `tools/match.py` or `tools/ladder` |
 | `./Gomoku --referee --black "<cmd>" --white "<cmd>" --opening "9,9 10,10 8,9" --time 500` | Referees one game between two pbrain engines under the subject rules (or `--freestyle`) and prints the result |
 | `./Gomoku --openings 20 [--seed 7]` | Prints random capture-free openings for `--referee` |
-| `./Gomoku --makebook 300 --candidates 4000 [--p "nn=1,nodes=300000"] [--band 300] [--jobs 2]` | Scores random openings with a search and prints a balanced opening book (those with \|score\| <= band). `--arena --book FILE` and `ladder.py run --book FILE` play from it; the shipped one is `books/balanced.txt` |
+| `./Gomoku --makebook 300 --candidates 4000 [--p "nn=1,nodes=300000"] [--band 300] [--jobs 2]` | Scores random openings with a search and prints a balanced opening book (those with \|score\| <= band). `--arena --book FILE` and `ladder.py run --book FILE` play from it; the shipped one is `books/balanced.txt`. With `--from games.txt --plies 12-24 [--min-caps 2]` it samples midgame positions from self-play games instead (`books/midgame.txt`, arena only: the pbrain protocol cannot pass capture counts) |
 | `./Gomoku --dumppol --data games.txt --out pol.bin` | Training data for the learned move ordering (`src/policy.rs`, trained by `tools/nn/policy.py`) |
 
 Parameter strings override fields of `search::Params`, for example
