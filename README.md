@@ -42,7 +42,7 @@ Parameter strings override fields of `search::Params`, for example
 - `src/gui/`: GPUI Kit interface
 - `docs/AI.md`: how the search and the heuristic work (the defense notes)
 - `tools/match.py`: match runner for Gomocup engines (freestyle rules)
-- `src/referee.rs`, `tools/ladder/ladder.py`: Elo ladder against other engines under the subject rules, every move judged by our rules code
+- `src/referee.rs`, `tools/ladder/`: Elo ladder against other engines under the subject rules, every move judged by our rules code (results in `docs/LADDER.md`)
 
 ## Strength
 
