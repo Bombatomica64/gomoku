@@ -280,12 +280,86 @@ pub fn openings(count: usize, rules: Rules, seed: u64) -> Vec<Vec<Pos>> {
 }
 
 /// Prints openings for `tools/ladder`, one per line as "x,y x,y ...".
+/// Text of an opening: `x,y x,y ...`.
+pub fn opening_str(o: &[Pos]) -> String {
+    o.iter().map(|&p| {
+        let (x, y) = xy(p);
+        format!("{x},{y}")
+    }).collect::<Vec<_>>().join(" ")
+}
+
+/// Reads an opening book: one opening per line (`x,y x,y ...`), anything
+/// after `#` ignored, blank lines skipped.
+pub fn load_book(path: &str) -> Result<Vec<Vec<Pos>>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        out.push(parse_moves(line).ok_or_else(|| format!("{path}:{}: bad opening", i + 1))?);
+    }
+    Ok(out)
+}
+
+/// `--makebook`: a balanced opening book. Scores `candidates` openings from
+/// [`openings`] with a search of `spec` (e.g. a fixed node budget, one
+/// thread), from the side to move's point of view, and prints, in generation
+/// order, the first `count` whose |score| is at most `band`, each followed by
+/// `# score`. A histogram of all scores goes to stderr.
+pub fn make_book(count: usize, candidates: usize, rules: Rules, seed: u64, spec: &str, jobs: usize, band: i32) {
+    use crate::search::{Params, Searcher};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    let mut params = Params { tt_bits: 20, time_ms: 100_000, hard_ms: 0, threads: 1, ..Params::default() };
+    if let Err(e) = params.apply(spec) {
+        eprintln!("{e}");
+        return;
+    }
+    let ops = openings(candidates, rules, seed);
+    let scores = Mutex::new(vec![None::<i32>; ops.len()]);
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|sc| {
+        for _ in 0..jobs.max(1) {
+            sc.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= ops.len() {
+                    break;
+                }
+                let mut b = Board::new(rules);
+                for &m in &ops[i] {
+                    b.make(m);
+                }
+                let mut s = Searcher::new(b, params.clone());
+                let r = s.search(|_| {});
+                scores.lock().unwrap()[i] = Some(r.score);
+                if (i + 1) % 100 == 0 {
+                    eprintln!("{} / {}", i + 1, ops.len());
+                }
+            });
+        }
+    });
+    let scores: Vec<i32> = scores.into_inner().unwrap().into_iter().map(|s| s.unwrap_or(i32::MAX)).collect();
+    let edges = [100, 250, 500, 1000, 2000, 4000, 8000, i32::MAX];
+    let mut hist = [0usize; 8];
+    for &v in &scores {
+        hist[edges.iter().position(|&e| v.abs() <= e).unwrap_or(7)] += 1;
+    }
+    eprintln!("|score| <= {:?}: {:?} of {}", edges, hist, scores.len());
+    let mut kept = 0;
+    println!("# balanced book: {count} of {candidates} openings (seed {seed}) with |score| <= {band}, search \"{spec}\"");
+    for (o, &v) in ops.iter().zip(&scores) {
+        if kept < count && v.abs() <= band {
+            println!("{}  # {v}", opening_str(o));
+            kept += 1;
+        }
+    }
+    eprintln!("kept {kept}");
+}
+
 pub fn print_openings(count: usize, rules: Rules, seed: u64) {
     for o in openings(count, rules, seed) {
-        let s: Vec<String> = o.iter().map(|&p| {
-            let (x, y) = xy(p);
-            format!("{x},{y}")
-        }).collect();
-        println!("{}", s.join(" "));
+        println!("{}", opening_str(&o));
     }
 }

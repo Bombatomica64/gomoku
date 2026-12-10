@@ -25,10 +25,12 @@ xcb and fontconfig development packages.
 |---|---|
 | `./Gomoku --bench [--time 450] [--p threads=4]` | Searches 4 fixed positions and prints depth, nodes, time and the principal variation for each |
 | `./Gomoku --selfplay --games 4 [-v]` | Plays the engine against itself |
-| `./Gomoku --arena --a "<params>" --b "<params>" --pairs 100 --time 150 --jobs 8` | A/B match between two parameter sets under the subject rules. Each opening is played twice with colours swapped. Prints the score and an Elo estimate. |
+| `./Gomoku --arena --a "<params>" --b "<params>" --pairs 100 --time 150 --jobs 8 [--book FILE]` | A/B match between two parameter sets under the subject rules. Each opening is played twice with colours swapped. Prints the score and an Elo estimate. |
 | `./Gomoku --pbrain [--freestyle] [--p threads=4]` | Gomocup protocol, for playing other engines through `tools/match.py` or `tools/ladder` |
 | `./Gomoku --referee --black "<cmd>" --white "<cmd>" --opening "9,9 10,10 8,9" --time 500` | Referees one game between two pbrain engines under the subject rules (or `--freestyle`) and prints the result |
 | `./Gomoku --openings 20 [--seed 7]` | Prints random capture-free openings for `--referee` |
+| `./Gomoku --makebook 300 --candidates 4000 [--p "nn=1,nodes=300000"] [--band 300] [--jobs 2]` | Scores random openings with a search and prints a balanced opening book (those with \|score\| <= band). `--arena --book FILE` and `ladder.py run --book FILE` play from it; the shipped one is `books/balanced.txt` |
+| `./Gomoku --dumppol --data games.txt --out pol.bin` | Training data for the learned move ordering (`src/policy.rs`, trained by `tools/nn/policy.py`) |
 
 Parameter strings override fields of `search::Params`, for example
 `"cap_w.2=700,tempo=60,threads=4,lmr=0"`.

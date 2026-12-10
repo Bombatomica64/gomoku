@@ -143,6 +143,27 @@ pub struct Params {
     pub lmrh: i32,
     /// `rfpi=P`: `rfp` margin discount when improving, in percent of `rfp`.
     pub rfpi: i32,
+    /// `nmp=R`: null-move pruning, base reduction `R` (0 = off). At a non-PV
+    /// node with remaining depth >= `nmpd`, in a quiet position (as for
+    /// `rfp`) where the side to move has no four to play and `eval >= beta`,
+    /// the side to move passes and the opponent is searched with a null
+    /// window at depth `depth - R - depth / 4`; if that still fails high, the
+    /// node is cut. Never two passes in a row.
+    pub nmp: i32,
+    /// `nmpd=D`: minimum remaining depth for `nmp`.
+    pub nmp_depth: i32,
+    /// `pol=K`: learned move ordering (`policy.rs`, on by default with K = 160),
+    /// K ordering points per nat
+    /// of policy log-probability below the best candidate (0 = off). It only
+    /// changes the order (and so which moves the beam keeps): the tactical
+    /// thresholds of LMR / LMP / futility still read the hand-made score.
+    pub pol: i32,
+    /// `polr=M`: policy-guided LMR, after pierrelgol. A late quiet move whose
+    /// policy score is `drop` (1/256 nats) below the best candidate's gets
+    /// `clamp((drop - polro) / polrd, -1, M)` more plies of reduction (0 = off).
+    pub polr: i32,
+    pub polro: i32,
+    pub polrd: i32,
 }
 
 impl Default for Params {
@@ -194,6 +215,14 @@ impl Default for Params {
             lmrb: 47,
             lmrh: 6997,
             rfpi: 69,
+            nmp: 0,
+            nmp_depth: 3,
+            // Learned move ordering: +38 +/-25 Elo timed (4 threads, 450 ms,
+            // 400 games), +33 / +40 at fixed nodes; see docs/AI.md.
+            pol: 160,
+            polr: 0,
+            polro: 512,
+            polrd: 512,
         }
     }
 }
@@ -262,6 +291,12 @@ impl Params {
                 ("lmrb", None) => self.lmrb = v.clamp(-200, 300) as i32,
                 ("lmrh", None) => self.lmrh = v.clamp(100, 1_000_000) as i32,
                 ("rfpi", None) => self.rfpi = v.clamp(0, 100) as i32,
+                ("nmp", None) => self.nmp = v.clamp(0, 20) as i32,
+                ("nmpd", None) => self.nmp_depth = v.clamp(1, 20) as i32,
+                ("pol", None) => self.pol = v.clamp(0, 100_000) as i32,
+                ("polr", None) => self.polr = v.clamp(0, 6) as i32,
+                ("polro", None) => self.polro = v.clamp(-10_000, 10_000) as i32,
+                ("polrd", None) => self.polrd = v.clamp(1, 10_000) as i32,
                 _ => return Err(format!("unknown parameter {k}")),
             }
         }
@@ -503,6 +538,12 @@ pub struct Searcher {
     tt: Arc<Tt>,
     killers: [[Pos; 2]; MAX_PLY],
     static_evals: [i32; MAX_PLY],
+    /// `null_move[ply]`: the move made at `ply` is a pass (`nmp`).
+    null_move: [bool; MAX_PLY],
+    /// `pol_drop[ply][pos]`: policy score of the move below the best
+    /// candidate's at that node (1/256 nats), for `polr`. Written by
+    /// `gen_moves` for its candidates only.
+    pol_drop: Vec<[i32; SIZE]>,
     history: Vec<[i32; SIZE]>,
     move_bufs: Vec<Vec<(Pos, i32)>>,
     mark: Vec<u32>,
@@ -545,6 +586,8 @@ impl Searcher {
             tt,
             killers: [[NO_POS; 2]; MAX_PLY],
             static_evals: [EVAL_NONE_I32; MAX_PLY],
+            null_move: [false; MAX_PLY],
+            pol_drop: vec![[0; SIZE]; MAX_PLY + 1],
             history: vec![[0; SIZE]; 2],
             move_bufs: (0..MAX_PLY + 1).map(|_| Vec::with_capacity(128)).collect(),
             mark: vec![0; SIZE],
@@ -810,6 +853,34 @@ impl Searcher {
                 out.push((c, s));
             }
         }
+        // Learned ordering: a bonus <= 0 relative to the best policy score,
+        // removed again after sorting and truncation.
+        let mut pol_bonus = [0i32; SIZE];
+        let use_pol =
+            (self.params.pol > 0 || self.params.polr > 0) && matches!(kind, Gen::Normal | Gen::Defend3) && out.len() > 1;
+        if use_pol {
+            if let Some(pol) = crate::policy::policy() {
+                let b = &self.board;
+                let mut best = i32::MIN;
+                for m in out.iter() {
+                    let v = pol.score_at(b, m.0, &my_caps, &op_caps, &my_threats);
+                    pol_bonus[m.0 as usize] = v;
+                    best = best.max(v);
+                }
+                let k = self.params.pol as i64;
+                let drops = &mut self.pol_drop[ply];
+                for m in out.iter_mut() {
+                    drops[m.0 as usize] = best - pol_bonus[m.0 as usize];
+                    if m.0 == tt_move {
+                        pol_bonus[m.0 as usize] = 0;
+                        continue;
+                    }
+                    let bonus = ((pol_bonus[m.0 as usize] - best) as i64 * k / 256) as i32;
+                    pol_bonus[m.0 as usize] = bonus;
+                    m.1 += bonus;
+                }
+            }
+        }
         let mut narrow = false;
         if ply == 0 && matches!(kind, Gen::Normal | Gen::Defend3) {
             if let Some(prior) = &self.prior {
@@ -839,6 +910,11 @@ impl Searcher {
             _ => usize::MAX,
         };
         out.truncate(cap);
+        if use_pol {
+            for m in out.iter_mut() {
+                m.1 -= pol_bonus[m.0 as usize];
+            }
+        }
         if narrow {
             if let Some(prior) = &self.prior {
                 let (keep, cut) = (self.params.tf_keep, self.params.tf_cut as f32 / 10000.0);
@@ -1027,10 +1103,11 @@ impl Searcher {
         let do_rfp = rfp > 0 && depth <= self.params.rfp_depth;
         let do_razor = razor > 0 && depth <= 2;
         let do_fp = fp > 0 && depth <= 2;
+        let do_nmp = self.params.nmp > 0 && depth >= self.params.nmp_depth && (ply == 0 || !self.null_move[ply - 1]);
         let non_pv_prunable = ply > 0 && !pv && beta.abs() < MATE_BOUND;
         let mut fp_prune = false;
         let mut not_improving = false;
-        if ((do_rfp || do_razor || do_fp) && non_pv_prunable) || self.params.impr {
+        if ((do_rfp || do_razor || do_fp || do_nmp) && non_pv_prunable) || self.params.impr {
             if self.quiet_node() {
                 let raw_eval = self.eval_cached(key, tt_eval);
                 let mut eval = raw_eval;
@@ -1066,6 +1143,7 @@ impl Searcher {
                     let b = &self.board;
                     let attack =
                         b.p4count[me as usize][P4_F4 as usize] + b.p4count[me as usize][P4_B4_F3 as usize] > 0;
+                    let no_four = b.four_set[me as usize].is_empty();
                     if do_razor && !attack && eval + razor * depth < alpha {
                         let v = self.qsearch(alpha, beta, ply, 0);
                         if v <= alpha || self.stop {
@@ -1074,6 +1152,21 @@ impl Searcher {
                     }
                     if do_fp && eval + fp * depth <= alpha {
                         fp_prune = true;
+                    }
+                    // Null move: if passing still fails high, a real move will too.
+                    if do_nmp && eval >= beta && no_four {
+                        let r = self.params.nmp + depth / 4;
+                        self.board.make_null();
+                        self.null_move[ply] = true;
+                        let v = -self.negamax(depth - r, -beta, -beta + 1, ply + 1);
+                        self.null_move[ply] = false;
+                        self.board.unmake_null();
+                        if self.stop {
+                            return 0;
+                        }
+                        if v >= beta {
+                            return if v >= MATE_BOUND { beta } else { v };
+                        }
                     }
                 }
             } else if self.params.impr {
@@ -1206,6 +1299,10 @@ impl Searcher {
                                 red -= 1;
                             } else if ord < 40 {
                                 red += 1;
+                            }
+                            if self.params.polr > 0 {
+                                let drop = self.pol_drop[ply][m as usize];
+                                red += ((drop - self.params.polro) / self.params.polrd).clamp(-1, self.params.polr);
                             }
                             if self.params.hmal {
                                 red -= self.history[me as usize][m as usize] / self.params.lmrh;
@@ -1651,6 +1748,7 @@ impl Searcher {
         self.seldepth = 0;
         self.killers = [[NO_POS; 2]; MAX_PLY];
         self.static_evals = [EVAL_NONE_I32; MAX_PLY];
+        self.null_move = [false; MAX_PLY];
         for h in self.history.iter_mut() {
             for v in h.iter_mut() {
                 *v /= 4;
