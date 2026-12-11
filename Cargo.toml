@@ -31,4 +31,9 @@ panic = "unwind"
 debug = false
 
 [profile.dev]
+# Keep the engine fast even on plain `cargo run` / `cargo test`, while building
+# third-party GUI crates quickly at opt-level 1.
+opt-level = 3
+
+[profile.dev.package."*"]
 opt-level = 1

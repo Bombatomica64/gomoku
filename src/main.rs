@@ -138,7 +138,15 @@ fn main() {
     } else {
         #[cfg(feature = "gui")]
         {
-            // GPUI panics when no display server is reachable: report it instead of a backtrace hint.
+            // On Linux, GPUI can hang without a display server instead of panicking.
+            #[cfg(target_os = "linux")]
+            if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+                eprintln!(
+                    "Gomoku: no graphical display found (set DISPLAY or WAYLAND_DISPLAY, or pass a CLI flag such as --bench)"
+                );
+                std::process::exit(1);
+            }
+            // GPUI panics when a display server is unreachable: report it instead of a backtrace hint.
             if std::panic::catch_unwind(gui::run).is_err() {
                 eprintln!("Gomoku: the graphical interface could not start (is a display available?)");
                 std::process::exit(1);
