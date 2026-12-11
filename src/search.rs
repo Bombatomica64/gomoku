@@ -572,6 +572,9 @@ pub struct Searcher {
 
 impl Searcher {
     pub fn new(board: Board, params: Params) -> Searcher {
+        if params.tf > 0 {
+            crate::tf::warm_gpu_sidecar(params.tf_alt);
+        }
         let tt = Arc::new(Tt::new(params.tt_bits));
         Self::with_tt(board, params, tt)
     }
@@ -652,11 +655,11 @@ impl Searcher {
         let me = self.board.side as usize;
         #[cfg(feature = "stats")]
         let t0 = Instant::now();
-        let net = crate::nn::net_by(self.params.nn_alt)?;
-        let logit = self.board.nn_logit_with(net, me)?;
+        let model = crate::nn::model_by(self.params.nn_alt)?;
+        let logit = self.board.nn_logit_with(model, me)?;
         crate::stat!(crate::stats::EVAL_NN, 1);
         crate::stat!(crate::stats::NN_REFRESH_NS, t0.elapsed().as_nanos());
-        Some(((logit * net.scale) as i32).clamp(-30000, 30000))
+        Some(((logit * model.scale()) as i32).clamp(-30000, 30000))
     }
 
     /// Handcrafted evaluation (side to move).
@@ -1665,9 +1668,13 @@ impl Searcher {
         // forced defence against a four).
         self.prior = None;
         if self.params.tf > 0 && self.needs_root_prior() {
-            let net = if self.params.tf_alt { crate::tf::alt_net() } else { crate::tf::net() };
-            if let Some(net) = net {
-                self.prior = Some(Arc::new(net.root_prior(&self.board, self.params.threads.max(1))));
+            if let Some(p) = crate::tf::gpu_root_prior(&self.board, self.params.tf_alt) {
+                self.prior = Some(Arc::new(p));
+            } else {
+                let net = if self.params.tf_alt { crate::tf::alt_net() } else { crate::tf::net() };
+                if let Some(net) = net {
+                    self.prior = Some(Arc::new(net.root_prior(&self.board, self.params.threads.max(1))));
+                }
             }
         }
 

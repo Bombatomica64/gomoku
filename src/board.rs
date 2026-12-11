@@ -244,7 +244,7 @@ pub struct Board {
     stack: Vec<Undo>,
     weights: CellWeights,
     /// Learned-evaluation accumulators, when enabled (see `nn.rs`).
-    pub nn: Option<crate::nn::Acc>,
+    pub nn: Option<crate::nn::NnState>,
 }
 
 impl Board {
@@ -322,33 +322,37 @@ impl Board {
         if !on {
             return;
         }
-        if crate::nn::net_by(alt).is_some() {
-            let mut acc = crate::nn::Acc::new(SIZE);
-            for p in all_positions() {
-                acc.mark(p as usize);
-            }
-            self.nn = Some(acc);
+        if let Some(m) = crate::nn::model_by(alt) {
+            self.nn = Some(m.new_state(&self.cells));
         }
     }
 
-    /// Learned-evaluation pooled vector for perspective `p` (0 black, 1 white).
+    /// Learned-evaluation pooled vector for perspective `p` (0 black, 1
+    /// white), for a GMN2/GMN4 network.
     pub fn nn_pool(&mut self, p: usize) -> Option<crate::nn::Pools> {
         let net = crate::nn::net()?;
-        let acc = self.nn.as_mut()?;
+        let Some(crate::nn::NnState::Mix(acc)) = self.nn.as_mut() else { return None };
         Some(*acc.pool(net, p, &self.cells, &self.keys))
     }
 
     /// Learned-evaluation logit for perspective `p` (0 black, 1 white).
     pub fn nn_logit(&mut self, p: usize) -> Option<f32> {
-        let net = crate::nn::net()?;
-        self.nn_logit_with(net, p)
+        let m = crate::nn::model()?;
+        self.nn_logit_with(m, p)
     }
 
-    /// Learned-evaluation logit using an explicit network.
-    pub fn nn_logit_with(&mut self, net: &crate::nn::Net, p: usize) -> Option<f32> {
-        let acc = self.nn.as_mut()?;
-        let pools = acc.pool(net, p, &self.cells, &self.keys);
-        Some(net.head(pools, self.captures[p], self.captures[1 - p]))
+    /// Learned-evaluation logit using an explicit network (the state must
+    /// have been built for it, see `set_nn_alt`).
+    pub fn nn_logit_with(&mut self, m: &crate::nn::Model, p: usize) -> Option<f32> {
+        let (own, opp) = (self.captures[p], self.captures[1 - p]);
+        match (m, self.nn.as_mut()?) {
+            (crate::nn::Model::Mix(net), crate::nn::NnState::Mix(acc)) => {
+                let pools = acc.pool(net, p, &self.cells, &self.keys);
+                Some(net.head(pools, own, opp))
+            }
+            (crate::nn::Model::Line(net), crate::nn::NnState::Line(acc)) => Some(acc.logit(net, p, own, opp)),
+            _ => None,
+        }
     }
 
     pub fn set_weights(&mut self, w: CellWeights) {
@@ -446,6 +450,14 @@ impl Board {
             self.stone_set[(code - 1) as usize].set(s);
         }
         let diff = (old ^ code) as u16;
+        let mix = match self.nn.as_mut() {
+            Some(crate::nn::NnState::Line(acc)) => {
+                acc.stone(s, old, code);
+                false
+            }
+            Some(crate::nn::NnState::Mix(_)) => true,
+            None => false,
+        };
         for d in 0..4 {
             let off = DIR[d];
             for k in 1..=4isize {
@@ -455,8 +467,10 @@ impl Board {
                     if content == WALL {
                         continue;
                     }
-                    if let Some(acc) = self.nn.as_mut() {
-                        acc.mark(c);
+                    if mix {
+                        if let Some(crate::nn::NnState::Mix(acc)) = self.nn.as_mut() {
+                            acc.mark(c);
+                        }
                     }
                     if content == EMPTY && self.refresh_pat(c, d) {
                         self.refresh_cell(c);
@@ -464,7 +478,7 @@ impl Board {
                 }
             }
         }
-        if let Some(acc) = self.nn.as_mut() {
+        if let Some(crate::nn::NnState::Mix(acc)) = self.nn.as_mut() {
             acc.mark(s);
         }
         if code == EMPTY {

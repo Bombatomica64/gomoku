@@ -1,6 +1,7 @@
 use gomoku::board::Rules;
 use gomoku::cli;
 
+#[cfg(feature = "gui")]
 mod gui;
 
 fn arg_val<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> T {
@@ -59,6 +60,10 @@ fn main() {
                 std::process::exit(2);
             }
         }
+    } else if args.iter().any(|a| a == "--dumptf2") {
+        let data: Vec<String> =
+            arg_val(&args, "--data", "games.txt".to_string()).split(',').map(str::to_string).collect();
+        gomoku::tune::dump_tf2(&data, &arg_val(&args, "--out", "tf2.bin".to_string()));
     } else if args.iter().any(|a| a == "--dumppol") {
         let data: Vec<String> =
             arg_val(&args, "--data", "games.txt".to_string()).split(',').map(str::to_string).collect();
@@ -131,9 +136,17 @@ fn main() {
     } else if args.iter().any(|a| a == "--pbrain") {
         cli::pbrain(rules, &arg_val(&args, "--p", String::new()));
     } else {
-        // GPUI panics when no display server is reachable: report it instead of a backtrace hint.
-        if std::panic::catch_unwind(gui::run).is_err() {
-            eprintln!("Gomoku: the graphical interface could not start (is a display available?)");
+        #[cfg(feature = "gui")]
+        {
+            // GPUI panics when no display server is reachable: report it instead of a backtrace hint.
+            if std::panic::catch_unwind(gui::run).is_err() {
+                eprintln!("Gomoku: the graphical interface could not start (is a display available?)");
+                std::process::exit(1);
+            }
+        }
+        #[cfg(not(feature = "gui"))]
+        {
+            eprintln!("Gomoku: built without the `gui` feature; pass a CLI flag such as --arena or --dumptf2");
             std::process::exit(1);
         }
     }

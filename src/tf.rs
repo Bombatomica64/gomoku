@@ -961,6 +961,131 @@ impl Tf {
     }
 }
 
+/// Persistent GPU/CPU root-prior sidecar (`tools/nn/tf_server.py`, GTF1/GTR1 protocol).
+/// Active only when `GOMOKU_TF_GPU_CMD` or `GOMOKU_TF_GPU_NET` is set.
+struct GpuSidecar {
+    child: std::process::Child,
+    stdin: std::io::BufWriter<std::process::ChildStdin>,
+    stdout: std::io::BufReader<std::process::ChildStdout>,
+}
+
+impl Drop for GpuSidecar {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl GpuSidecar {
+    fn spawn() -> Option<Self> {
+        use std::process::{Command, Stdio};
+        let parts: Vec<String> = if let Ok(cmd) = std::env::var("GOMOKU_TF_GPU_CMD") {
+            let p: Vec<String> = cmd.split_whitespace().map(str::to_string).collect();
+            if p.is_empty() { return None; }
+            p
+        } else if let Ok(net) = std::env::var("GOMOKU_TF_GPU_NET") {
+            if net.is_empty() { return None; }
+            let py = std::env::var("GOMOKU_TF_PYTHON").unwrap_or_else(|_| "python3".to_string());
+            let script = std::env::var("GOMOKU_TF_SERVER").unwrap_or_else(|_| "tools/nn/tf_server.py".to_string());
+            vec![py, script, net]
+        } else {
+            return None;
+        };
+        let mut child = Command::new(&parts[0])
+            .args(&parts[1..])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|e| eprintln!("GOMOKU_TF_GPU spawn failed: {e}"))
+            .ok()?;
+        let stdin = std::io::BufWriter::new(child.stdin.take()?);
+        let stdout = std::io::BufReader::new(child.stdout.take()?);
+        Some(GpuSidecar { child, stdin, stdout })
+    }
+
+    fn eval(&mut self, b: &Board) -> Option<Vec<f32>> {
+        use crate::board::{PAD, W};
+        use std::io::{Read, Write};
+        let mut req = [0u8; 376];
+        req[..4].copy_from_slice(b"GTF1");
+        let me = b.side + 1;
+        for (t, p) in all_positions().enumerate() {
+            let v = b.at(p);
+            req[4 + t] = if v == EMPTY { 0 } else if v == me { 1 } else { 2 };
+        }
+        let s = b.side as usize;
+        req[365] = b.captures[s];
+        req[366] = b.captures[1 - s];
+        req[367] = u8::from(b.pending == b.side + 1);
+        req[368] = u8::from(b.pending == (1 - b.side) + 1);
+        let hist = b.history();
+        let pos_idx = |m: crate::board::Pos| -> u16 {
+            let (x, y) = (m as usize % W - PAD, m as usize / W - PAD);
+            (y * N + x) as u16
+        };
+        let l1 = hist.last().map_or(u16::MAX, |&m| pos_idx(m));
+        let l2 = if hist.len() >= 2 { pos_idx(hist[hist.len() - 2]) } else { u16::MAX };
+        req[369..371].copy_from_slice(&l1.to_le_bytes());
+        req[371..373].copy_from_slice(&l2.to_le_bytes());
+
+        self.stdin.write_all(&req).ok()?;
+        self.stdin.flush().ok()?;
+
+        let mut res = [0u8; 4 + (CELLS + 1) * 4];
+        self.stdout.read_exact(&mut res).ok()?;
+        if &res[..4] != b"GTR1" {
+            return None;
+        }
+        let mut prior = vec![0f32; SIZE];
+        for (t, p) in all_positions().enumerate() {
+            let off = 4 + t * 4;
+            prior[p as usize] = f32::from_le_bytes(res[off..off + 4].try_into().unwrap());
+        }
+        Some(prior)
+    }
+}
+
+static GPU_SIDECAR: OnceLock<Option<std::sync::Mutex<GpuSidecar>>> = OnceLock::new();
+static GPU_ALT_ONLY: OnceLock<bool> = OnceLock::new();
+
+fn gpu_alt_only() -> bool {
+    *GPU_ALT_ONLY.get_or_init(|| {
+        std::env::var("GOMOKU_TF_GPU_ALT_ONLY").ok().is_some_and(|v| v == "1" || v == "true")
+    })
+}
+
+/// Pre-spawn and warm up the optional GPU sidecar before the first move's clock starts.
+pub fn warm_gpu_sidecar(tf_alt: bool) {
+    if gpu_alt_only() && !tf_alt {
+        return;
+    }
+    if std::env::var_os("GOMOKU_TF_GPU_CMD").is_none() && std::env::var_os("GOMOKU_TF_GPU_NET").is_none() {
+        return;
+    }
+    static WARMED: OnceLock<()> = OnceLock::new();
+    WARMED.get_or_init(|| {
+        if let Some(sc) = GPU_SIDECAR.get_or_init(|| GpuSidecar::spawn().map(std::sync::Mutex::new)).as_ref() {
+            if let Ok(mut guard) = sc.lock() {
+                let dummy = Board::new(crate::board::Rules::SUBJECT);
+                let _ = guard.eval(&dummy);
+            }
+        }
+    });
+}
+
+/// Probe the optional persistent GPU/CPU transformer sidecar when `GOMOKU_TF_GPU_CMD`
+/// or `GOMOKU_TF_GPU_NET` is set. Set `GOMOKU_TF_GPU_ALT_ONLY=1` to restrict it to
+/// `tf_alt=1` (for head-to-head arenas against the built-in CPU transformer).
+pub fn gpu_root_prior(b: &Board, tf_alt: bool) -> Option<Vec<f32>> {
+    if gpu_alt_only() && !tf_alt {
+        return None;
+    }
+    let sc = GPU_SIDECAR.get_or_init(|| GpuSidecar::spawn().map(std::sync::Mutex::new)).as_ref()?;
+    let mut guard = sc.lock().ok()?;
+    guard.eval(b)
+}
+
 /// Compare with the reference outputs written by `tf.py export --samples`:
 /// prints the largest differences and returns whether they are within tolerance.
 pub fn check(net: &Tf, samples: &str, reference: &str) -> bool {

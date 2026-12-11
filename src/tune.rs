@@ -202,7 +202,7 @@ pub fn gendata(games: usize, time_ms: u64, jobs: usize, seed: u64, spec: &str, o
     use std::sync::{Arc, Mutex};
     let mut params = Params::default();
     params.time_ms = time_ms;
-    params.tt_bits = 20;
+    params.tt_bits = 16;
     if let Err(e) = params.apply(spec) {
         eprintln!("{e}");
         return;
@@ -219,66 +219,69 @@ pub fn gendata(games: usize, time_ms: u64, jobs: usize, seed: u64, spec: &str, o
     let handles: Vec<_> = (0..jobs.max(1))
         .map(|_| {
             let (next, file, params) = (next.clone(), file.clone(), params.clone());
-            std::thread::spawn(move || loop {
-                let gi = next.fetch_add(1, Ordering::SeqCst);
-                if gi >= games {
-                    break;
-                }
-                let mut rng = Rng((seed ^ (gi as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)) | 1);
-                for _ in 0..4 {
-                    rng.next();
-                }
-                // Random opening: 3 to 7 stones in the 9x9 centre square (fewer
-                // stones give too few distinct openings, and the engine plays
-                // almost deterministically from each).
-                let mut b = Board::new(Rules::SUBJECT);
-                let n = 3 + (rng.next() % 5) as usize;
-                let mut tries = 0;
-                while b.ply() < n && tries < 100 {
-                    tries += 1;
-                    let p = if b.ply() == 0 {
-                        pos(9, 9)
-                    } else {
-                        pos(5 + (rng.next() % 9) as usize, 5 + (rng.next() % 9) as usize)
+            std::thread::spawn(move || {
+                let mut s = Searcher::new(Board::new(Rules::SUBJECT), params);
+                loop {
+                    let gi = next.fetch_add(1, Ordering::SeqCst);
+                    if gi >= games {
+                        break;
+                    }
+                    let mut rng = Rng((seed ^ (gi as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)) | 1);
+                    for _ in 0..4 {
+                        rng.next();
+                    }
+                    // Random opening: 3 to 7 stones in the 9x9 centre square (fewer
+                    // stones give too few distinct openings, and the engine plays
+                    // almost deterministically from each).
+                    let mut b = Board::new(Rules::SUBJECT);
+                    let n = 3 + (rng.next() % 5) as usize;
+                    let mut tries = 0;
+                    while b.ply() < n && tries < 100 {
+                        tries += 1;
+                        let p = if b.ply() == 0 {
+                            pos(9, 9)
+                        } else {
+                            pos(5 + (rng.next() % 9) as usize, 5 + (rng.next() % 9) as usize)
+                        };
+                        if b.at(p) == EMPTY && b.is_legal(p, b.side) && b.make(p) != Status::Ongoing {
+                            b.unmake();
+                        }
+                    }
+                    s.clear();
+                    // Search score of each move from the mover's point of view (none for the opening).
+                    let mut scores: Vec<Option<i32>> = vec![None; b.ply()];
+                    let status = loop {
+                        s.set_board(&b);
+                        let r = s.search(|_| {});
+                        if r.best == NO_POS || !b.is_legal(r.best, b.side) {
+                            break Status::Win(1 - b.side, WinKind::Five);
+                        }
+                        scores.push(Some(r.score));
+                        let st = b.make(r.best);
+                        if st != Status::Ongoing {
+                            break st;
+                        }
                     };
-                    if b.at(p) == EMPTY && b.is_legal(p, b.side) && b.make(p) != Status::Ongoing {
-                        b.unmake();
+                    let result = match status {
+                        Status::Win(BLACK, _) => "1",
+                        Status::Win(_, _) => "0",
+                        _ => "0.5",
+                    };
+                    let moves: Vec<String> = b
+                        .history()
+                        .iter()
+                        .zip(scores.iter())
+                        .map(|(m, sc)| match sc {
+                            Some(v) => format!("{m}/{v}"),
+                            None => m.to_string(),
+                        })
+                        .collect();
+                    let mut f = file.lock().unwrap();
+                    let _ = writeln!(f, "{result} {}", moves.join(" "));
+                    let _ = f.flush();
+                    if gi % 50 == 0 {
+                        eprintln!("game {gi} ({} moves, {result}) after {:.0}s", b.ply(), start.elapsed().as_secs_f64());
                     }
-                }
-                let mut s = Searcher::new(b.clone(), params.clone());
-                // Search score of each move from the mover's point of view (none for the opening).
-                let mut scores: Vec<Option<i32>> = vec![None; b.ply()];
-                let status = loop {
-                    s.set_board(&b);
-                    let r = s.search(|_| {});
-                    if r.best == NO_POS || !b.is_legal(r.best, b.side) {
-                        break Status::Win(1 - b.side, WinKind::Five);
-                    }
-                    scores.push(Some(r.score));
-                    let st = b.make(r.best);
-                    if st != Status::Ongoing {
-                        break st;
-                    }
-                };
-                let result = match status {
-                    Status::Win(BLACK, _) => "1",
-                    Status::Win(_, _) => "0",
-                    _ => "0.5",
-                };
-                let moves: Vec<String> = b
-                    .history()
-                    .iter()
-                    .zip(scores.iter())
-                    .map(|(m, sc)| match sc {
-                        Some(v) => format!("{m}/{v}"),
-                        None => m.to_string(),
-                    })
-                    .collect();
-                let mut f = file.lock().unwrap();
-                let _ = writeln!(f, "{result} {}", moves.join(" "));
-                let _ = f.flush();
-                if gi % 50 == 0 {
-                    eprintln!("game {gi} ({} moves, {result}) after {:.0}s", b.ply(), start.elapsed().as_secs_f64());
                 }
             })
         })
@@ -293,6 +296,9 @@ pub const NN_RECORD: usize = 361 + 2 + 4 + 1 + 4;
 /// With `policy`, records also carry the move played (u16 LE, y * 19 + x) and
 /// whether the position is quiet (u8).
 pub const TF_RECORD: usize = NN_RECORD + 3;
+/// KataGo-aux transformer v2 record (384 bytes): NN_RECORD (372) + mv (u16) +
+/// opp_mv (u16) + last1 (u16) + last2 (u16) + margin (i8) + remaining (u16) + flags (u8).
+pub const TF2_RECORD: usize = NN_RECORD + 12;
 
 /// Export the quiet positions of the games in `paths` for network training.
 /// Each record: 361 cells from the side to move's view (0 empty, 1 own,
@@ -314,7 +320,7 @@ pub fn dump_nn(paths: &[String], out: &str, policy: bool, filter_blunders: bool)
     };
     // With a network named by GOMOKU_NN, also write its logit for each record
     // to `<out>.eval` (f32 LE), to check the trainer computes the same thing.
-    let net = std::env::var_os("GOMOKU_NN").and_then(|_| crate::nn::net());
+    let net = std::env::var_os("GOMOKU_NN").and_then(|_| crate::nn::model());
     let mut evals = net.and_then(|_| std::fs::File::create(format!("{out}.eval")).ok()).map(std::io::BufWriter::new);
     let mut s = Searcher::new(Board::new(Rules::SUBJECT), Params { tt_bits: 1, nn: net.is_some(), ..Params::default() });
     let (mut games, mut n, mut blunders) = (0u32, 0usize, 0usize);
@@ -373,8 +379,7 @@ pub fn dump_nn(paths: &[String], out: &str, policy: bool, filter_blunders: bool)
                             rec.push((quiet as u8) | ((blunder as u8) << 1));
                         }
                         let _ = w.write_all(&rec);
-                        if let (Some(ev), Some(net), Some(pool)) = (evals.as_mut(), net, s.board.nn_pool(b.side as usize)) {
-                            let x = net.head(&pool, cm, co);
+                        if let (Some(ev), Some(x)) = (evals.as_mut(), s.board.nn_logit(b.side as usize)) {
                             let _ = ev.write_all(&x.to_le_bytes());
                         }
                         n += 1;
@@ -395,6 +400,110 @@ pub fn dump_nn(paths: &[String], out: &str, policy: bool, filter_blunders: bool)
     } else {
         eprintln!("{games} games, {n} positions -> {out}");
     }
+}
+
+/// Export rich 384-byte KataGo-auxiliary records (`TF2_RECORD`) for `tools/nn/tf_v2.py`.
+/// Skips unscored random opening stones and records `mv`, `opp_mv`, `last1`, `last2`,
+/// final capture `margin`, `remaining` plies, and `flags` (quiet / pending / blunder).
+pub fn dump_tf2(paths: &[String], out: &str) {
+    let mut w = match std::fs::File::create(out) {
+        Ok(f) => std::io::BufWriter::with_capacity(1 << 20, f),
+        Err(e) => {
+            eprintln!("cannot create {out}: {e}");
+            return;
+        }
+    };
+    let pos_idx = |m: Pos| -> u16 {
+        let (x, y) = (m as usize % W - PAD, m as usize / W - PAD);
+        (y * N + x) as u16
+    };
+    let mut s = Searcher::new(Board::new(Rules::SUBJECT), Params { tt_bits: 1, nn: false, ..Params::default() });
+    let (mut games, mut n, mut quiet_n) = (0u32, 0usize, 0usize);
+    let mut pending_recs: Vec<(u8, Vec<u8>)> = Vec::with_capacity(64);
+    for path in paths {
+        let Ok(f) = std::fs::File::open(path) else {
+            eprintln!("cannot open {path}");
+            continue;
+        };
+        for line in std::io::BufReader::new(f).lines().map_while(Result::ok) {
+            let mut it = line.split_whitespace();
+            let Some(rb) = it.next().and_then(|v| v.parse::<f32>().ok()) else { continue };
+            let moves: Vec<(Pos, Option<i32>)> = it
+                .filter_map(|v| {
+                    let mut p = v.split('/');
+                    let m = p.next()?.parse().ok()?;
+                    Some((m, p.next().and_then(|x| x.parse().ok())))
+                })
+                .collect();
+            if moves.is_empty() {
+                continue;
+            }
+            games += 1;
+            let opening: Vec<Pos> = moves.iter().take_while(|m| m.1.is_none()).map(|m| m.0).collect();
+            let key = opening_key(&opening);
+            let mut b = Board::new(Rules::SUBJECT);
+            pending_recs.clear();
+            let total_plies = moves.len();
+            for (mi, &(m, score)) in moves.iter().enumerate() {
+                if let (Some(score), true) = (score, b.ply() >= 4) {
+                    s.set_board(&b);
+                    let quiet = is_quiet(&s);
+                    let me = stone(b.side);
+                    let mut rec = Vec::with_capacity(TF2_RECORD);
+                    for p in all_positions() {
+                        let v = b.at(p);
+                        rec.push(if v == EMPTY { 0 } else if v == me { 1 } else { 2 });
+                    }
+                    let side = b.side as usize;
+                    rec.push(b.captures[side]);
+                    rec.push(b.captures[1 - side]);
+                    rec.extend_from_slice(&score.to_le_bytes());
+                    let r = if b.side == BLACK { rb } else { 1.0 - rb };
+                    rec.push((r * 2.0).round() as u8);
+                    rec.extend_from_slice(&key.to_le_bytes());
+                    rec.extend_from_slice(&pos_idx(m).to_le_bytes());
+                    let opp_mv = moves.get(mi + 1).map_or(u16::MAX, |&(om, _)| pos_idx(om));
+                    rec.extend_from_slice(&opp_mv.to_le_bytes());
+                    let last1 = if mi >= 1 { pos_idx(moves[mi - 1].0) } else { u16::MAX };
+                    let last2 = if mi >= 2 { pos_idx(moves[mi - 2].0) } else { u16::MAX };
+                    rec.extend_from_slice(&last1.to_le_bytes());
+                    rec.extend_from_slice(&last2.to_le_bytes());
+                    rec.push(0u8); // margin placeholder, filled after game ends
+                    let rem = (total_plies - mi).min(u16::MAX as usize) as u16;
+                    rec.extend_from_slice(&rem.to_le_bytes());
+                    let own_pend = u8::from(b.pending == b.side + 1);
+                    let opp_pend = u8::from(b.pending == (1 - b.side) + 1);
+                    let blunder = if score.abs() <= MATE_BOUND {
+                        moves.get(mi + 1).and_then(|&(_, ns)| ns).is_some_and(|next_sc| {
+                            next_sc > MATE_BOUND || -(score as i64 + next_sc as i64) < -2500
+                        })
+                    } else {
+                        false
+                    };
+                    let flags = (quiet as u8) | (own_pend << 1) | (opp_pend << 2) | ((blunder as u8) << 3);
+                    rec.push(flags);
+                    debug_assert_eq!(rec.len(), TF2_RECORD);
+                    pending_recs.push((b.side, rec));
+                    if quiet {
+                        quiet_n += 1;
+                    }
+                }
+                if b.make(m) != Status::Ongoing {
+                    break;
+                }
+            }
+            let final_caps = b.captures;
+            for (side_u8, mut rec) in pending_recs.drain(..) {
+                let s_idx = side_u8 as usize;
+                let margin = (final_caps[s_idx] as i8 - final_caps[1 - s_idx] as i8) as u8;
+                rec[NN_RECORD + 8] = margin;
+                let _ = w.write_all(&rec);
+                n += 1;
+            }
+        }
+    }
+    let _ = w.flush();
+    eprintln!("{games} games, {n} tf2 positions ({quiet_n} quiet) -> {out}");
 }
 
 /// `--dumppol`: training data for the learned move ordering (`policy.rs`).
