@@ -43,8 +43,9 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("checkpoint", help="NetV2 .pt checkpoint from tf_v2.py")
     ap.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"])
-    ap.add_argument("--fp32", action="store_true", help="disable FP16 on CUDA")
-    ap.add_argument("--cuda-graph", action="store_true", help="capture CUDA graph for minimum T500 latency")
+    ap.add_argument("--fp32", action="store_true", help="force FP32 on CUDA")
+    ap.add_argument("--fp16", action="store_true", help="force FP16 on CUDA (even on TU117/T500 where FP32 is faster)")
+    ap.add_argument("--cuda-graph", action="store_true", help="capture CUDA graph for minimum latency")
     ap.add_argument("--threads", type=int, default=4)
     args = ap.parse_args()
 
@@ -57,7 +58,15 @@ def main():
 
     model, _ = load_ckpt(args.checkpoint, device)
     model.eval()
-    use_fp16 = device.type == "cuda" and not args.fp32
+    # TU117/TU116 GPUs (T400/T500/T600/GTX 1650/1660) lack Tensor Cores, making FP32 ~2.9x faster than FP16.
+    gpu_name = torch.cuda.get_device_name(device) if device.type == "cuda" else ""
+    slow_fp16_gpu = any(tag in gpu_name for tag in ("T400", "T500", "T600", "GTX 16", "MX"))
+    if args.fp32:
+        use_fp16 = False
+    elif args.fp16:
+        use_fp16 = device.type == "cuda"
+    else:
+        use_fp16 = device.type == "cuda" and not slow_fp16_gpu
     if use_fp16:
         model = model.half()
 

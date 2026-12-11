@@ -572,6 +572,9 @@ pub struct Searcher {
 
 impl Searcher {
     pub fn new(board: Board, params: Params) -> Searcher {
+        if params.tf > 0 {
+            crate::tf::warm_gpu_sidecar(params.tf_alt);
+        }
         let tt = Arc::new(Tt::new(params.tt_bits));
         Self::with_tt(board, params, tt)
     }

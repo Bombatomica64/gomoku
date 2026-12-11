@@ -1046,20 +1046,42 @@ impl GpuSidecar {
     }
 }
 
+static GPU_SIDECAR: OnceLock<Option<std::sync::Mutex<GpuSidecar>>> = OnceLock::new();
+static GPU_ALT_ONLY: OnceLock<bool> = OnceLock::new();
+
+fn gpu_alt_only() -> bool {
+    *GPU_ALT_ONLY.get_or_init(|| {
+        std::env::var("GOMOKU_TF_GPU_ALT_ONLY").ok().is_some_and(|v| v == "1" || v == "true")
+    })
+}
+
+/// Pre-spawn and warm up the optional GPU sidecar before the first move's clock starts.
+pub fn warm_gpu_sidecar(tf_alt: bool) {
+    if gpu_alt_only() && !tf_alt {
+        return;
+    }
+    if std::env::var_os("GOMOKU_TF_GPU_CMD").is_none() && std::env::var_os("GOMOKU_TF_GPU_NET").is_none() {
+        return;
+    }
+    static WARMED: OnceLock<()> = OnceLock::new();
+    WARMED.get_or_init(|| {
+        if let Some(sc) = GPU_SIDECAR.get_or_init(|| GpuSidecar::spawn().map(std::sync::Mutex::new)).as_ref() {
+            if let Ok(mut guard) = sc.lock() {
+                let dummy = Board::new(crate::board::Rules::SUBJECT);
+                let _ = guard.eval(&dummy);
+            }
+        }
+    });
+}
+
 /// Probe the optional persistent GPU/CPU transformer sidecar when `GOMOKU_TF_GPU_CMD`
 /// or `GOMOKU_TF_GPU_NET` is set. Set `GOMOKU_TF_GPU_ALT_ONLY=1` to restrict it to
 /// `tf_alt=1` (for head-to-head arenas against the built-in CPU transformer).
 pub fn gpu_root_prior(b: &Board, tf_alt: bool) -> Option<Vec<f32>> {
-    use std::sync::Mutex;
-    static ALT_ONLY: OnceLock<bool> = OnceLock::new();
-    let alt_only = *ALT_ONLY.get_or_init(|| {
-        std::env::var("GOMOKU_TF_GPU_ALT_ONLY").ok().is_some_and(|v| v == "1" || v == "true")
-    });
-    if alt_only && !tf_alt {
+    if gpu_alt_only() && !tf_alt {
         return None;
     }
-    static SIDECAR: OnceLock<Option<Mutex<GpuSidecar>>> = OnceLock::new();
-    let sc = SIDECAR.get_or_init(|| GpuSidecar::spawn().map(Mutex::new)).as_ref()?;
+    let sc = GPU_SIDECAR.get_or_init(|| GpuSidecar::spawn().map(std::sync::Mutex::new)).as_ref()?;
     let mut guard = sc.lock().ok()?;
     guard.eval(b)
 }
