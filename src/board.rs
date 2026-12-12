@@ -1001,6 +1001,77 @@ impl Board {
         })
     }
 
+    /// Exact `(my_caps, op_caps, my_threats)` counts at empty cell `ci` for `me`
+    /// directly from its 4 line keys via `pattern::tables().cap_info` (zero board scan).
+    #[inline(always)]
+    pub fn cell_cap_counts(&self, ci: usize, me: usize) -> (usize, usize, usize) {
+        let tab = &tables().cap_info;
+        let k = self.keys_at(ci);
+        let (mut n_my, mut n_op, mut n_thr) = (0usize, 0usize, 0usize);
+        for d in 0..4 {
+            let info = unsafe { *tab.get_unchecked(k[d] as usize) };
+            if me == 0 {
+                n_my += (info & 3) as usize;
+                n_op += ((info >> 2) & 3) as usize;
+                n_thr += ((info >> 4) & 3) as usize;
+            } else {
+                n_my += ((info >> 2) & 3) as usize;
+                n_op += (info & 3) as usize;
+                n_thr += ((info >> 6) & 3) as usize;
+            }
+        }
+        (n_my, n_op, n_thr)
+    }
+
+    /// Scan only `attacker`'s captures (and optionally capture threats) into stack
+    /// slices (zero heap allocations). Used only in tactical `gen_moves` branches
+    /// (`Break`, `Win`, `Defend4`, `Defend3`); `Normal` nodes never call this.
+    #[inline]
+    pub fn capture_scan_me(&self, attacker: u8, my_caps: &mut [Pos], mut my_threats: Option<&mut [Pos]>) -> (usize, usize) {
+        if !self.rules.captures {
+            return (0, 0);
+        }
+        let me = stone(attacker);
+        let op = stone(1 - attacker);
+        let mut n_mc = 0usize;
+        let mut n_mt = 0usize;
+        let cells = &self.cells;
+        unsafe {
+            for p in self.stone_set[(1 - attacker) as usize].iter() {
+                let s = p as isize;
+                for &d in &DIR {
+                    if *cells.get_unchecked((s + d) as usize) != op {
+                        continue;
+                    }
+                    let a = (s - d) as usize;
+                    let b = (s + 2 * d) as usize;
+                    let ca = *cells.get_unchecked(a);
+                    let cb = *cells.get_unchecked(b);
+                    if ca == me && cb == EMPTY {
+                        if n_mc < my_caps.len() {
+                            *my_caps.get_unchecked_mut(n_mc) = b as Pos;
+                            n_mc += 1;
+                        }
+                    } else if cb == me && ca == EMPTY {
+                        if n_mc < my_caps.len() {
+                            *my_caps.get_unchecked_mut(n_mc) = a as Pos;
+                            n_mc += 1;
+                        }
+                    } else if ca == EMPTY && cb == EMPTY {
+                        if let Some(th) = my_threats.as_deref_mut() {
+                            if n_mt + 1 < th.len() {
+                                *th.get_unchecked_mut(n_mt) = a as Pos;
+                                *th.get_unchecked_mut(n_mt + 1) = b as Pos;
+                                n_mt += 2;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (n_mc, n_mt)
+    }
+
     /// Does `attacker` have at least one capture move right now? (Zero allocations, early exit.)
     #[inline]
     pub fn has_capture_move(&self, attacker: u8) -> bool {
@@ -1023,97 +1094,6 @@ impl Board {
             }
         }
         false
-    }
-
-    /// Scan captures into stack-friendly slices/counts (zero heap allocations).
-    /// Returns `(n_my_caps, n_my_threats, n_op_touched)`:
-    /// - `my_caps[..n_my_caps]` lists `attacker`'s capture squares (with multiplicity),
-    /// - `my_threats[..n_my_threats]` lists `attacker`'s capture-threat squares,
-    /// - `my_cap_cnt`, `my_thr_cnt`, `op_cap_cnt` are incremented per square and `op_touched[..n_op_touched]`
-    ///   records every square touched in `op_cap_cnt` so callers can zero only those entries.
-    #[inline]
-    pub fn capture_scan_fast(
-        &self,
-        attacker: u8,
-        my_caps: &mut [Pos],
-        my_threats: &mut [Pos],
-        op_touched: &mut [Pos],
-        my_cap_cnt: &mut [u8; SIZE],
-        my_thr_cnt: &mut [u8; SIZE],
-        op_cap_cnt: &mut [u8; SIZE],
-    ) -> (usize, usize, usize) {
-        if !self.rules.captures {
-            return (0, 0, 0);
-        }
-        let me = stone(attacker);
-        let op = stone(1 - attacker);
-        let mut n_mc = 0usize;
-        let mut n_mt = 0usize;
-        let mut n_ot = 0usize;
-        let cells = &self.cells;
-        unsafe {
-            // Victim = op -> attacker's captures & capture threats.
-            for p in self.stone_set[(1 - attacker) as usize].iter() {
-                let s = p as isize;
-                for &d in &DIR {
-                    if *cells.get_unchecked((s + d) as usize) != op {
-                        continue;
-                    }
-                    let a = (s - d) as usize;
-                    let b = (s + 2 * d) as usize;
-                    let ca = *cells.get_unchecked(a);
-                    let cb = *cells.get_unchecked(b);
-                    if ca == me && cb == EMPTY {
-                        if n_mc < my_caps.len() {
-                            *my_caps.get_unchecked_mut(n_mc) = b as Pos;
-                            n_mc += 1;
-                            *my_cap_cnt.get_unchecked_mut(b) += 1;
-                        }
-                    } else if cb == me && ca == EMPTY {
-                        if n_mc < my_caps.len() {
-                            *my_caps.get_unchecked_mut(n_mc) = a as Pos;
-                            n_mc += 1;
-                            *my_cap_cnt.get_unchecked_mut(a) += 1;
-                        }
-                    } else if ca == EMPTY && cb == EMPTY {
-                        if n_mt + 1 < my_threats.len() {
-                            *my_threats.get_unchecked_mut(n_mt) = a as Pos;
-                            *my_threats.get_unchecked_mut(n_mt + 1) = b as Pos;
-                            n_mt += 2;
-                            *my_thr_cnt.get_unchecked_mut(a) += 1;
-                            *my_thr_cnt.get_unchecked_mut(b) += 1;
-                        }
-                    }
-                }
-            }
-            // Victim = me -> opponent's captures (only counts needed).
-            for p in self.stone_set[attacker as usize].iter() {
-                let s = p as isize;
-                for &d in &DIR {
-                    if *cells.get_unchecked((s + d) as usize) != me {
-                        continue;
-                    }
-                    let a = (s - d) as usize;
-                    let b = (s + 2 * d) as usize;
-                    let ca = *cells.get_unchecked(a);
-                    let cb = *cells.get_unchecked(b);
-                    if ca == op && cb == EMPTY {
-                        if n_ot < op_touched.len() {
-                            *op_touched.get_unchecked_mut(n_ot) = b as Pos;
-                            n_ot += 1;
-                            *op_cap_cnt.get_unchecked_mut(b) += 1;
-                        }
-                    } else if cb == op && ca == EMPTY {
-                        if n_ot < op_touched.len() {
-                            *op_touched.get_unchecked_mut(n_ot) = a as Pos;
-                            n_ot += 1;
-                            *op_cap_cnt.get_unchecked_mut(a) += 1;
-                        }
-                    }
-                }
-            }
-        }
-        (n_mc, n_mt, n_ot)
     }
 
     /// Positions where `attacker` can capture a pair right now.

@@ -85,6 +85,11 @@ pub struct Policy {
     /// `line` expanded over raw board keys, per side to move (no colour swap
     /// or mirror folding at search time).
     raw: [Vec<i16>; 2],
+    /// Packed `(raw[me][key] as u16) | ((cap_info_rel[me][key] as u32) << 16)`:
+    /// high 16 bits hold 4-bit counts `(my_caps) | (op_caps << 4) | (my_threats << 8)`
+    /// for one line key from `me`'s perspective, so 4 loads give both the policy
+    /// line score and exact capture/threat counts with zero extra cache misses.
+    raw_packed: [Vec<u32>; 2],
     combo: [i32; COMBO],
     mycap: [i32; CAP],
     opcap: [i32; CAP],
@@ -127,31 +132,40 @@ impl Policy {
         s
     }
 
-    /// Fast score using precomputed capture/threat counts for cell `ci`
-    /// (same exact value as `score_at`).
+    /// Precomputed capture score when `(n_my, n_op, n_thr) == (0, 0, 0)`.
     #[inline(always)]
-    pub fn score_with_counts(
-        &self,
-        b: &Board,
-        ci: usize,
-        me: usize,
-        op: usize,
-        n_my: usize,
-        n_op: usize,
-        n_thr: usize,
-        cap0: i32,
-    ) -> i32 {
-        let raw = &self.raw[me];
+    pub fn zero_cap_score(&self, my_captured: u8, op_captured: u8) -> i32 {
+        self.mycap[cap_index(0, my_captured) as usize]
+            + self.opcap[cap_index(0, op_captured) as usize]
+            + self.thr[cap_index(0, my_captured) as usize]
+    }
+
+    /// Combined policy score AND capture/threat counts `(pol_score, n_my, n_op, n_thr)`
+    /// from the cell's 4 line keys alone (zero `capture_scan`, zero extra cache misses).
+    #[inline(always)]
+    pub fn score_and_caps(&self, b: &Board, ci: usize, me: usize, op: usize, cap0: i32) -> (i32, usize, usize, usize) {
+        let rp = &self.raw_packed[me];
         let k = b.keys_at(ci);
+        let (p0, p1, p2, p3) = unsafe {
+            (
+                *rp.get_unchecked(k[0] as usize),
+                *rp.get_unchecked(k[1] as usize),
+                *rp.get_unchecked(k[2] as usize),
+                *rp.get_unchecked(k[3] as usize),
+            )
+        };
         let mut s = unsafe {
             *self.combo.get_unchecked(*b.p4[me].get_unchecked(ci) as usize * NP4 + *b.p4[op].get_unchecked(ci) as usize)
-                + *raw.get_unchecked(k[0] as usize) as i32
-                + *raw.get_unchecked(k[1] as usize) as i32
-                + *raw.get_unchecked(k[2] as usize) as i32
-                + *raw.get_unchecked(k[3] as usize) as i32
-        };
+        } + (p0 as i16 as i32)
+            + (p1 as i16 as i32)
+            + (p2 as i16 as i32)
+            + (p3 as i16 as i32);
+        let csum = (p0 >> 16) + (p1 >> 16) + (p2 >> 16) + (p3 >> 16);
+        let n_my = (csum & 0xF) as usize;
+        let n_op = ((csum >> 4) & 0xF) as usize;
+        let n_thr = ((csum >> 8) & 0xF) as usize;
         if b.rules.captures {
-            if (n_my | n_op | n_thr) == 0 {
+            if csum == 0 {
                 s += cap0;
             } else {
                 s += unsafe {
@@ -161,15 +175,7 @@ impl Policy {
                 };
             }
         }
-        s
-    }
-
-    /// Precomputed capture score when `(n_my, n_op, n_thr) == (0, 0, 0)`.
-    #[inline(always)]
-    pub fn zero_cap_score(&self, my_captured: u8, op_captured: u8) -> i32 {
-        self.mycap[cap_index(0, my_captured) as usize]
-            + self.opcap[cap_index(0, op_captured) as usize]
-            + self.thr[cap_index(0, my_captured) as usize]
+        (s, n_my, n_op, n_thr)
     }
 
     /// File format: `GPL1`, then little-endian i16 line[LINE], i32 combo[COMBO],
@@ -183,7 +189,23 @@ impl Policy {
         let line: Vec<i16> = (0..LINE)
             .map(|i| i16::from_le_bytes([data[off + 2 * i], data[off + 2 * i + 1]]))
             .collect();
-        let raw = [false, true].map(|white| (0..LINE).map(|k| line[rel_key(k as u16, white) as usize]).collect());
+        let raw: [Vec<i16>; 2] =
+            [false, true].map(|white| (0..LINE).map(|k| line[rel_key(k as u16, white) as usize]).collect());
+        let cap_tab = &crate::pattern::tables().cap_info;
+        let raw_packed: [Vec<u32>; 2] = [0usize, 1usize].map(|me| {
+            (0..LINE)
+                .map(|k| {
+                    let ci = cap_tab[k];
+                    let (my_c, op_c, my_t) = if me == 0 {
+                        ((ci & 3) as u32, ((ci >> 2) & 3) as u32, ((ci >> 4) & 3) as u32)
+                    } else {
+                        (((ci >> 2) & 3) as u32, (ci & 3) as u32, ((ci >> 6) & 3) as u32)
+                    };
+                    let caps = my_c | (op_c << 4) | (my_t << 8);
+                    (raw[me][k] as u16 as u32) | (caps << 16)
+                })
+                .collect()
+        });
         off += 2 * LINE;
         let mut rd = |out: &mut [i32]| {
             for v in out.iter_mut() {
@@ -191,7 +213,7 @@ impl Policy {
                 off += 4;
             }
         };
-        let mut p = Policy { line, raw, combo: [0; COMBO], mycap: [0; CAP], opcap: [0; CAP], thr: [0; CAP] };
+        let mut p = Policy { line, raw, raw_packed, combo: [0; COMBO], mycap: [0; CAP], opcap: [0; CAP], thr: [0; CAP] };
         rd(&mut p.combo);
         rd(&mut p.mycap);
         rd(&mut p.opcap);
@@ -236,7 +258,16 @@ mod tests {
         b.capture_scan(1 - b.side, Some(&mut oc), None);
         for c in crate::board::all_positions() {
             if b.at(c) == crate::pattern::EMPTY {
-                assert_eq!(p.score_at(&b, c, &mc, &oc, &th), p.score(&features(&b, c, &mc, &oc, &th)));
+                let want = p.score(&features(&b, c, &mc, &oc, &th));
+                assert_eq!(p.score_at(&b, c, &mc, &oc, &th), want);
+                let me = b.side as usize;
+                let op = 1 - me;
+                let cap0 = p.zero_cap_score(b.captures[me], b.captures[op]);
+                let (got, nm, no, nt) = p.score_and_caps(&b, c as usize, me, op, cap0);
+                assert_eq!(got, want);
+                assert_eq!(nm, mc.iter().filter(|&&x| x == c).count());
+                assert_eq!(no, oc.iter().filter(|&&x| x == c).count());
+                assert_eq!(nt, th.iter().filter(|&&x| x == c).count());
             }
         }
     }
