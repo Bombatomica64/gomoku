@@ -547,6 +547,9 @@ pub struct Searcher {
     move_bufs: Vec<Vec<(Pos, i32)>>,
     pol_buf: Vec<i32>,
     pol_bonus_lut: [i32; SIZE],
+    cands_buf: [Pos; 361],
+    caps_buf: [Pos; 128],
+    threats_buf: [Pos; 256],
     mark: Vec<u32>,
     mark_gen: u32,
     nodes: u64,
@@ -597,6 +600,9 @@ impl Searcher {
             move_bufs: (0..MAX_PLY + 1).map(|_| Vec::with_capacity(128)).collect(),
             pol_buf: Vec::with_capacity(256),
             pol_bonus_lut: [0; SIZE],
+            cands_buf: [0; 361],
+            caps_buf: [0; 128],
+            threats_buf: [0; 256],
             mark: vec![0; SIZE],
             mark_gen: 0,
             nodes: 0,
@@ -798,7 +804,6 @@ impl Searcher {
         let (meu, opu) = (me as usize, op as usize);
         let captures_on = self.board.rules.captures;
 
-        let mut cands_arr = [0 as Pos; 361];
         let mut ncands = 0usize;
         let kind;
         let fast_normal;
@@ -806,14 +811,14 @@ impl Searcher {
             if self.board.pending == op + 1 {
                 kind = Gen::Break;
                 fast_normal = false;
-                let mut my_caps = [0 as Pos; 128];
-                let (n_mc, _) = self.board.capture_scan_me(me, &mut my_caps, None);
+                let (n_mc, _) = self.board.capture_scan_me(me, &mut self.caps_buf, None);
                 let g = self.next_mark();
-                for &c in &my_caps[..n_mc] {
+                for i in 0..n_mc {
+                    let c = self.caps_buf[i];
                     let ci = c as usize;
                     if self.mark[ci] != g {
                         self.mark[ci] = g;
-                        cands_arr[ncands] = c;
+                        self.cands_buf[ncands] = c;
                         ncands += 1;
                     }
                 }
@@ -828,19 +833,19 @@ impl Searcher {
                         let ci = c as usize;
                         if self.mark[ci] != g {
                             self.mark[ci] = g;
-                            cands_arr[ncands] = c;
+                            self.cands_buf[ncands] = c;
                             ncands += 1;
                         }
                     }
                 }
                 if captures_on && self.board.captures[meu] >= 4 {
-                    let mut my_caps = [0 as Pos; 128];
-                    let (n_mc, _) = self.board.capture_scan_me(me, &mut my_caps, None);
-                    for &c in &my_caps[..n_mc] {
+                    let (n_mc, _) = self.board.capture_scan_me(me, &mut self.caps_buf, None);
+                    for i in 0..n_mc {
+                        let c = self.caps_buf[i];
                         let ci = c as usize;
                         if self.mark[ci] != g {
                             self.mark[ci] = g;
-                            cands_arr[ncands] = c;
+                            self.cands_buf[ncands] = c;
                             ncands += 1;
                         }
                     }
@@ -848,10 +853,8 @@ impl Searcher {
             } else if self.board.p4count[opu][P4_FIVE as usize] > 0 {
                 kind = Gen::Defend4;
                 fast_normal = false;
-                let mut my_caps = [0 as Pos; 128];
-                let mut my_threats = [0 as Pos; 256];
                 let (n_mc, n_mt) = if captures_on {
-                    self.board.capture_scan_me(me, &mut my_caps, Some(&mut my_threats))
+                    self.board.capture_scan_me(me, &mut self.caps_buf, Some(&mut self.threats_buf))
                 } else {
                     (0, 0)
                 };
@@ -860,25 +863,33 @@ impl Searcher {
                     let ci = c as usize;
                     if self.mark[ci] != g {
                         self.mark[ci] = g;
-                        cands_arr[ncands] = c;
+                        self.cands_buf[ncands] = c;
                         ncands += 1;
                     }
                 }
-                for &c in my_caps[..n_mc].iter().chain(my_threats[..n_mt].iter()) {
+                for i in 0..n_mc {
+                    let c = self.caps_buf[i];
                     let ci = c as usize;
                     if self.mark[ci] != g {
                         self.mark[ci] = g;
-                        cands_arr[ncands] = c;
+                        self.cands_buf[ncands] = c;
+                        ncands += 1;
+                    }
+                }
+                for i in 0..n_mt {
+                    let c = self.threats_buf[i];
+                    let ci = c as usize;
+                    if self.mark[ci] != g {
+                        self.mark[ci] = g;
+                        self.cands_buf[ncands] = c;
                         ncands += 1;
                     }
                 }
             } else if self.board.p4count[opu][P4_F4 as usize] + self.board.p4count[opu][P4_B4_F3 as usize] > 0 {
                 kind = Gen::Defend3;
                 fast_normal = false;
-                let mut my_caps = [0 as Pos; 128];
-                let mut my_threats = [0 as Pos; 256];
                 let (n_mc, n_mt) = if captures_on {
-                    self.board.capture_scan_me(me, &mut my_caps, Some(&mut my_threats))
+                    self.board.capture_scan_me(me, &mut self.caps_buf, Some(&mut self.threats_buf))
                 } else {
                     (0, 0)
                 };
@@ -887,15 +898,25 @@ impl Searcher {
                     let ci = c as usize;
                     if self.mark[ci] != g {
                         self.mark[ci] = g;
-                        cands_arr[ncands] = c;
+                        self.cands_buf[ncands] = c;
                         ncands += 1;
                     }
                 }
-                for &c in my_caps[..n_mc].iter().chain(my_threats[..n_mt].iter()) {
+                for i in 0..n_mc {
+                    let c = self.caps_buf[i];
                     let ci = c as usize;
                     if self.mark[ci] != g {
                         self.mark[ci] = g;
-                        cands_arr[ncands] = c;
+                        self.cands_buf[ncands] = c;
+                        ncands += 1;
+                    }
+                }
+                for i in 0..n_mt {
+                    let c = self.threats_buf[i];
+                    let ci = c as usize;
+                    if self.mark[ci] != g {
+                        self.mark[ci] = g;
+                        self.cands_buf[ncands] = c;
                         ncands += 1;
                     }
                 }
@@ -907,7 +928,7 @@ impl Searcher {
                     let b = &self.board;
                     for c in b.cand_set.iter() {
                         self.mark[c as usize] = g;
-                        cands_arr[ncands] = c;
+                        self.cands_buf[ncands] = c;
                         ncands += 1;
                     }
                     let r = b.rules.pro as usize;
@@ -916,7 +937,7 @@ impl Searcher {
                         let ci = c as usize;
                         if b.cells[ci] == EMPTY && (r..=r + 1).contains(&d) && self.mark[ci] != g {
                             self.mark[ci] = g;
-                            cands_arr[ncands] = c;
+                            self.cands_buf[ncands] = c;
                             ncands += 1;
                         }
                     }
@@ -971,7 +992,8 @@ impl Searcher {
                 }
             }
         } else if let Some(pol) = pol_opt {
-            for &c in &cands_arr[..ncands] {
+            for idx in 0..ncands {
+                let c = self.cands_buf[idx];
                 if self.board.is_legal(c, me) {
                     let ci = c as usize;
                     let (v, n_my, n_op, n_thr, ord_pat, p4_me, p4_op) =
@@ -984,7 +1006,8 @@ impl Searcher {
                 }
             }
         } else {
-            for &c in &cands_arr[..ncands] {
+            for idx in 0..ncands {
+                let c = self.cands_buf[idx];
                 if self.board.is_legal(c, me) {
                     let ci = c as usize;
                     let (n_my, n_op, n_thr) = if captures_on {

@@ -715,34 +715,29 @@ impl Board {
         self.p4_undo.reserve(64);
         unsafe {
             // PAD = 4 guarantees all `si ± k*off` are in `0..SIZE`; WALL != EMPTY so no WALL check needed.
+            macro_rules! step_key_place {
+                ($cu:expr, $d:expr, $sh:expr) => {{
+                    let cu = $cu as usize;
+                    let kp = self.keys.get_unchecked_mut(cu).get_unchecked_mut($d);
+                    let ok = *kp;
+                    let nk = ok ^ (diff << $sh);
+                    *kp = nk;
+                    if *self.cells.get_unchecked(cu) == EMPTY && (TRACK_EVAL || t.has_threat(ok) || t.has_threat(nk)) {
+                        *empties.get_unchecked_mut(ne) = (cu as u16, $d as u8, nk);
+                        ne += 1;
+                    }
+                }};
+            }
             for d in 0..4usize {
                 let off = *DIR.get_unchecked(d);
-                let mut c = si;
-                for k in 1..=4isize {
-                    c -= off;
-                    let cu = c as usize;
-                    let kp = self.keys.get_unchecked_mut(cu).get_unchecked_mut(d);
-                    let ok = *kp;
-                    let nk = ok ^ (diff << (2 * (k + 3)));
-                    *kp = nk;
-                    if *self.cells.get_unchecked(cu) == EMPTY && (TRACK_EVAL || t.has_threat(ok) || t.has_threat(nk)) {
-                        *empties.get_unchecked_mut(ne) = (cu as u16, d as u8, nk);
-                        ne += 1;
-                    }
-                }
-                let mut c = si;
-                for k in 1..=4isize {
-                    c += off;
-                    let cu = c as usize;
-                    let kp = self.keys.get_unchecked_mut(cu).get_unchecked_mut(d);
-                    let ok = *kp;
-                    let nk = ok ^ (diff << (2 * (4 - k)));
-                    *kp = nk;
-                    if *self.cells.get_unchecked(cu) == EMPTY && (TRACK_EVAL || t.has_threat(ok) || t.has_threat(nk)) {
-                        *empties.get_unchecked_mut(ne) = (cu as u16, d as u8, nk);
-                        ne += 1;
-                    }
-                }
+                step_key_place!(si - off, d, 8);
+                step_key_place!(si - 2 * off, d, 10);
+                step_key_place!(si - 3 * off, d, 12);
+                step_key_place!(si - 4 * off, d, 14);
+                step_key_place!(si + off, d, 6);
+                step_key_place!(si + 2 * off, d, 4);
+                step_key_place!(si + 3 * off, d, 2);
+                step_key_place!(si + 4 * off, d, 0);
             }
             let pat_base = self.pat_undo.as_mut_ptr();
             let mut pat_ptr = pat_base.add(self.pat_undo.len());
@@ -771,18 +766,26 @@ impl Board {
             }
             self.pat_undo.set_len(pat_ptr.offset_from(pat_base) as usize);
             self.p4_undo.set_len(p4_ptr.offset_from(p4_base) as usize);
-            // Update near counts and cand_set in the 5x5 Chebyshev-2 box around `s`.
-            let mut row = si - 2 * W as isize - 2;
+            // SWAR 5-byte-at-a-time near increment + cand_set update in the 5x5 box around `s`.
+            // All near bytes are in 0..=25 (< 128), so `!(v + 0x7F..7F) & 0x80..80` detects exact zeros.
+            const ONE5: u64 = 0x0000_0001_0101_0101;
+            const ADD7F5: u64 = 0x0000_007F_7F7F_7F7F;
+            const HI5: u64 = 0x0000_0080_8080_8080;
+            let mut row = (si - 2 * W as isize - 2) as usize;
             for _ in 0..5 {
-                for dx in 0..5isize {
-                    let cu = (row + dx) as usize;
-                    let n = *self.near.get_unchecked(cu);
-                    *self.near.get_unchecked_mut(cu) = n + 1;
-                    if n == 0 && *self.cells.get_unchecked(cu) == EMPTY {
+                let ptr = self.near.as_mut_ptr().add(row) as *mut u64;
+                let v = ptr.read_unaligned();
+                ptr.write_unaligned(v.wrapping_add(ONE5));
+                let mut z = (!v.wrapping_add(ADD7F5)) & HI5;
+                while z != 0 {
+                    let dx = (z.trailing_zeros() >> 3) as usize;
+                    z &= z - 1;
+                    let cu = row + dx;
+                    if *self.cells.get_unchecked(cu) == EMPTY {
                         self.cand_set.set(cu);
                     }
                 }
-                row += W as isize;
+                row += W;
             }
         }
     }
@@ -811,34 +814,29 @@ impl Board {
         self.pat_undo.reserve(33);
         self.p4_undo.reserve(66);
         unsafe {
+            macro_rules! step_key_rem {
+                ($cu:expr, $d:expr, $sh:expr) => {{
+                    let cu = $cu as usize;
+                    let kp = self.keys.get_unchecked_mut(cu).get_unchecked_mut($d);
+                    let ok = *kp;
+                    let nk = ok ^ (diff << $sh);
+                    *kp = nk;
+                    if *self.cells.get_unchecked(cu) == EMPTY && (TRACK_EVAL || t.has_threat(ok) || t.has_threat(nk)) {
+                        *empties.get_unchecked_mut(ne) = (cu as u16, $d as u8, nk);
+                        ne += 1;
+                    }
+                }};
+            }
             for d in 0..4usize {
                 let off = *DIR.get_unchecked(d);
-                let mut c = si;
-                for k in 1..=4isize {
-                    c -= off;
-                    let cu = c as usize;
-                    let kp = self.keys.get_unchecked_mut(cu).get_unchecked_mut(d);
-                    let ok = *kp;
-                    let nk = ok ^ (diff << (2 * (k + 3)));
-                    *kp = nk;
-                    if *self.cells.get_unchecked(cu) == EMPTY && (TRACK_EVAL || t.has_threat(ok) || t.has_threat(nk)) {
-                        *empties.get_unchecked_mut(ne) = (cu as u16, d as u8, nk);
-                        ne += 1;
-                    }
-                }
-                let mut c = si;
-                for k in 1..=4isize {
-                    c += off;
-                    let cu = c as usize;
-                    let kp = self.keys.get_unchecked_mut(cu).get_unchecked_mut(d);
-                    let ok = *kp;
-                    let nk = ok ^ (diff << (2 * (4 - k)));
-                    *kp = nk;
-                    if *self.cells.get_unchecked(cu) == EMPTY && (TRACK_EVAL || t.has_threat(ok) || t.has_threat(nk)) {
-                        *empties.get_unchecked_mut(ne) = (cu as u16, d as u8, nk);
-                        ne += 1;
-                    }
-                }
+                step_key_rem!(si - off, d, 8);
+                step_key_rem!(si - 2 * off, d, 10);
+                step_key_rem!(si - 3 * off, d, 12);
+                step_key_rem!(si - 4 * off, d, 14);
+                step_key_rem!(si + off, d, 6);
+                step_key_rem!(si + 2 * off, d, 4);
+                step_key_rem!(si + 3 * off, d, 2);
+                step_key_rem!(si + 4 * off, d, 0);
             }
             let pat_base = self.pat_undo.as_mut_ptr();
             let mut pat_ptr = pat_base.add(self.pat_undo.len());
@@ -889,17 +887,21 @@ impl Board {
             self.p4_undo.set_len(p4_ptr.offset_from(p4_base) as usize);
 
             // Decrement near counts and update cand_set in the 5x5 box around `s`.
-            let mut row = si - 2 * W as isize - 2;
+            const ONE5: u64 = 0x0000_0001_0101_0101;
+            const ADD7F5: u64 = 0x0000_007F_7F7F_7F7F;
+            const HI5: u64 = 0x0000_0080_8080_8080;
+            let mut row = (si - 2 * W as isize - 2) as usize;
             for _ in 0..5 {
-                for dx in 0..5isize {
-                    let cu = (row + dx) as usize;
-                    let n = *self.near.get_unchecked(cu) - 1;
-                    *self.near.get_unchecked_mut(cu) = n;
-                    if n == 0 {
-                        self.cand_set.clear(cu);
-                    }
+                let ptr = self.near.as_mut_ptr().add(row) as *mut u64;
+                let nv = ptr.read_unaligned().wrapping_sub(ONE5);
+                ptr.write_unaligned(nv);
+                let mut z = (!nv.wrapping_add(ADD7F5)) & HI5;
+                while z != 0 {
+                    let dx = (z.trailing_zeros() >> 3) as usize;
+                    z &= z - 1;
+                    self.cand_set.clear(row + dx);
                 }
-                row += W as isize;
+                row += W;
             }
             if *self.near.get_unchecked(s) > 0 {
                 self.cand_set.set(s);
@@ -1565,17 +1567,24 @@ impl Board {
                         *self.keys.get_unchecked_mut((ci + 3 * off) as usize).get_unchecked_mut(d) ^= diff_op << 2;
                         *self.keys.get_unchecked_mut((ci + 4 * off) as usize).get_unchecked_mut(d) ^= diff_op;
                     }
-                    let mut row = ci - 2 * W as isize - 2;
+                    const ONE5: u64 = 0x0000_0001_0101_0101;
+                    const ADD7F5: u64 = 0x0000_007F_7F7F_7F7F;
+                    const HI5: u64 = 0x0000_0080_8080_8080;
+                    let mut row = (ci - 2 * W as isize - 2) as usize;
                     for _ in 0..5 {
-                        for dx in 0..5isize {
-                            let cu = (row + dx) as usize;
-                            let n = *self.near.get_unchecked(cu);
-                            *self.near.get_unchecked_mut(cu) = n + 1;
-                            if n == 0 && *self.cells.get_unchecked(cu) == EMPTY {
+                        let ptr = self.near.as_mut_ptr().add(row) as *mut u64;
+                        let v = ptr.read_unaligned();
+                        ptr.write_unaligned(v.wrapping_add(ONE5));
+                        let mut z = (!v.wrapping_add(ADD7F5)) & HI5;
+                        while z != 0 {
+                            let dx = (z.trailing_zeros() >> 3) as usize;
+                            z &= z - 1;
+                            let cu = row + dx;
+                            if *self.cells.get_unchecked(cu) == EMPTY {
                                 self.cand_set.set(cu);
                             }
                         }
-                        row += W as isize;
+                        row += W;
                     }
                 }
                 self.captures[p as usize] -= u.ncap / 2;
@@ -1659,17 +1668,21 @@ impl Board {
                     }
                 }
             }
-            let mut row = si - 2 * W as isize - 2;
+            const ONE5: u64 = 0x0000_0001_0101_0101;
+            const ADD7F5: u64 = 0x0000_007F_7F7F_7F7F;
+            const HI5: u64 = 0x0000_0080_8080_8080;
+            let mut row = (si - 2 * W as isize - 2) as usize;
             for _ in 0..5 {
-                for dx in 0..5isize {
-                    let cu = (row + dx) as usize;
-                    let n = *self.near.get_unchecked(cu) - 1;
-                    *self.near.get_unchecked_mut(cu) = n;
-                    if n == 0 {
-                        self.cand_set.clear(cu);
-                    }
+                let ptr = self.near.as_mut_ptr().add(row) as *mut u64;
+                let nv = ptr.read_unaligned().wrapping_sub(ONE5);
+                ptr.write_unaligned(nv);
+                let mut z = (!nv.wrapping_add(ADD7F5)) & HI5;
+                while z != 0 {
+                    let dx = (z.trailing_zeros() >> 3) as usize;
+                    z &= z - 1;
+                    self.cand_set.clear(row + dx);
                 }
-                row += W as isize;
+                row += W;
             }
             if *self.near.get_unchecked(s) > 0 {
                 self.cand_set.set(s);
