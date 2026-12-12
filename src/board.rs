@@ -1148,6 +1148,45 @@ impl Board {
         (n_my, n_op, n_thr)
     }
 
+    /// Visit every adjacent same-color pair `(s, s + d)` of `victim` in exact ascending `(s, DIR)`
+    /// order using bitboard shifts (`stone_set & (stone_set >> d)`). Stops early if `f` returns true.
+    #[inline(always)]
+    fn for_each_pair(&self, victim: usize, mut f: impl FnMut(isize, isize) -> bool) -> bool {
+        let words = &self.stone_set[victim].0;
+        // Playable cells span indices 112..=616 -> words 1..=9 (word 10 is always 0).
+        for i in 1..=9 {
+            let w = unsafe { *words.get_unchecked(i) };
+            if w == 0 {
+                continue;
+            }
+            let wn = unsafe { *words.get_unchecked(i + 1) };
+            let p0 = w & ((w >> 1) | (wn << 63));
+            let p1 = w & ((w >> 27) | (wn << 37));
+            let p2 = w & ((w >> 28) | (wn << 36));
+            let p3 = w & ((w >> 26) | (wn << 38));
+            let mut any = p0 | p1 | p2 | p3;
+            while any != 0 {
+                let b = any.trailing_zeros();
+                any &= any - 1;
+                let bit = 1u64 << b;
+                let s = ((i << 6) | b as usize) as isize;
+                if (p0 & bit) != 0 && f(s, 1) {
+                    return true;
+                }
+                if (p1 & bit) != 0 && f(s, 27) {
+                    return true;
+                }
+                if (p2 & bit) != 0 && f(s, 28) {
+                    return true;
+                }
+                if (p3 & bit) != 0 && f(s, 26) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Scan only `attacker`'s captures (and optionally capture threats) into stack
     /// slices (zero heap allocations). Used only in tactical `gen_moves` branches
     /// (`Break`, `Win`, `Defend4`, `Defend3`); `Normal` nodes never call this.
@@ -1157,43 +1196,37 @@ impl Board {
             return (0, 0);
         }
         let me = stone(attacker);
-        let op = stone(1 - attacker);
         let mut n_mc = 0usize;
         let mut n_mt = 0usize;
         let cells = &self.cells;
-        unsafe {
-            for p in self.stone_set[(1 - attacker) as usize].iter() {
-                let s = p as isize;
-                for &d in &DIR {
-                    if *cells.get_unchecked((s + d) as usize) != op {
-                        continue;
+        self.for_each_pair((1 - attacker) as usize, |s, d| {
+            unsafe {
+                let a = (s - d) as usize;
+                let b = (s + 2 * d) as usize;
+                let ca = *cells.get_unchecked(a);
+                let cb = *cells.get_unchecked(b);
+                if ca == me && cb == EMPTY {
+                    if n_mc < my_caps.len() {
+                        *my_caps.get_unchecked_mut(n_mc) = b as Pos;
+                        n_mc += 1;
                     }
-                    let a = (s - d) as usize;
-                    let b = (s + 2 * d) as usize;
-                    let ca = *cells.get_unchecked(a);
-                    let cb = *cells.get_unchecked(b);
-                    if ca == me && cb == EMPTY {
-                        if n_mc < my_caps.len() {
-                            *my_caps.get_unchecked_mut(n_mc) = b as Pos;
-                            n_mc += 1;
-                        }
-                    } else if cb == me && ca == EMPTY {
-                        if n_mc < my_caps.len() {
-                            *my_caps.get_unchecked_mut(n_mc) = a as Pos;
-                            n_mc += 1;
-                        }
-                    } else if ca == EMPTY && cb == EMPTY {
-                        if let Some(th) = my_threats.as_deref_mut() {
-                            if n_mt + 1 < th.len() {
-                                *th.get_unchecked_mut(n_mt) = a as Pos;
-                                *th.get_unchecked_mut(n_mt + 1) = b as Pos;
-                                n_mt += 2;
-                            }
+                } else if cb == me && ca == EMPTY {
+                    if n_mc < my_caps.len() {
+                        *my_caps.get_unchecked_mut(n_mc) = a as Pos;
+                        n_mc += 1;
+                    }
+                } else if ca == EMPTY && cb == EMPTY {
+                    if let Some(th) = my_threats.as_deref_mut() {
+                        if n_mt + 1 < th.len() {
+                            *th.get_unchecked_mut(n_mt) = a as Pos;
+                            *th.get_unchecked_mut(n_mt + 1) = b as Pos;
+                            n_mt += 2;
                         }
                     }
                 }
             }
-        }
+            false
+        });
         (n_mc, n_mt)
     }
 
@@ -1204,21 +1237,12 @@ impl Board {
             return false;
         }
         let me = stone(attacker);
-        let op = stone(1 - attacker);
-        for p in self.stone_set[(1 - attacker) as usize].iter() {
-            let s = p as isize;
-            for &d in &DIR {
-                if self.cells[(s + d) as usize] != op {
-                    continue;
-                }
-                let ca = self.cells[(s - d) as usize];
-                let cb = self.cells[(s + 2 * d) as usize];
-                if (ca == me && cb == EMPTY) || (cb == me && ca == EMPTY) {
-                    return true;
-                }
-            }
-        }
-        false
+        let cells = &self.cells;
+        self.for_each_pair((1 - attacker) as usize, |s, d| unsafe {
+            let ca = *cells.get_unchecked((s - d) as usize);
+            let cb = *cells.get_unchecked((s + 2 * d) as usize);
+            (ca == me && cb == EMPTY) || (cb == me && ca == EMPTY)
+        })
     }
 
     /// Positions where `attacker` can capture a pair right now.
@@ -1301,95 +1325,84 @@ impl Board {
         // Scan capture moves of `breaker` (pairs of `owner` stones flanked by `me` and `EMPTY`).
         let mut tested = [0u16; 64];
         let mut n_tested = 0usize;
-        unsafe {
-            for p in self.stone_set[owner as usize].iter() {
-                let s = p as isize;
-                for &d in &DIR {
-                    if *cells.get_unchecked((s + d) as usize) != op {
-                        continue;
-                    }
-                    let a = (s - d) as usize;
-                    let b = (s + 2 * d) as usize;
-                    let ca = *cells.get_unchecked(a);
-                    let cb = *cells.get_unchecked(b);
-                    let cap_sq = if ca == me && cb == EMPTY {
-                        b
-                    } else if cb == me && ca == EMPTY {
-                        a
-                    } else {
-                        continue;
-                    };
-                    if base_caps >= 4 {
-                        return true;
-                    }
-                    // Deduplicate capture square (rarely more than 1-4 total).
-                    let cq16 = cap_sq as u16;
-                    if tested[..n_tested].contains(&cq16) {
-                        continue;
-                    }
-                    if n_tested < tested.len() {
-                        tested[n_tested] = cq16;
-                        n_tested += 1;
-                    }
-                    // Collect all opponent stones captured if `breaker` plays at `cap_sq`.
-                    let mut removed = [0usize; 16];
-                    let mut nrem = 0usize;
-                    let mut pairs = 0u8;
-                    let cs = cap_sq as isize;
-                    for &rd in &RAYS {
-                        let r1 = (cs + rd) as usize;
-                        let r2 = (cs + 2 * rd) as usize;
-                        if *cells.get_unchecked(r1) == op
-                            && *cells.get_unchecked(r2) == op
-                            && *cells.get_unchecked((cs + 3 * rd) as usize) == me
-                        {
-                            removed[nrem] = r1;
-                            removed[nrem + 1] = r2;
-                            nrem += 2;
-                            pairs += 1;
-                        }
-                    }
-                    if base_caps + pairs >= 5 {
-                        return true;
-                    }
-                    // Check whether EVERY five through `last_s` is broken once `removed[..nrem]` are cleared.
-                    let mut all_broken = true;
-                    for fi in 0..n_fives {
-                        let (d, lo, hi) = five_lines[fi];
-                        let step = *DIR.get_unchecked(d);
-                        let mut run = 0isize;
-                        let mut still_five = false;
-                        for k in lo..=hi {
-                            let sq = (ls + k * step) as usize;
-                            let mut is_rem = false;
-                            for ri in 0..nrem {
-                                if removed[ri] == sq {
-                                    is_rem = true;
-                                    break;
-                                }
-                            }
-                            if is_rem {
-                                run = 0;
-                            } else {
-                                run += 1;
-                                if run >= 5 {
-                                    still_five = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if still_five {
-                            all_broken = false;
+        self.for_each_pair(owner as usize, |s, d| unsafe {
+            let a = (s - d) as usize;
+            let b = (s + 2 * d) as usize;
+            let ca = *cells.get_unchecked(a);
+            let cb = *cells.get_unchecked(b);
+            let cap_sq = if ca == me && cb == EMPTY {
+                b
+            } else if cb == me && ca == EMPTY {
+                a
+            } else {
+                return false;
+            };
+            if base_caps >= 4 {
+                return true;
+            }
+            // Deduplicate capture square (rarely more than 1-4 total).
+            let cq16 = cap_sq as u16;
+            if tested[..n_tested].contains(&cq16) {
+                return false;
+            }
+            if n_tested < tested.len() {
+                tested[n_tested] = cq16;
+                n_tested += 1;
+            }
+            // Collect all opponent stones captured if `breaker` plays at `cap_sq`.
+            let mut removed = [0usize; 16];
+            let mut nrem = 0usize;
+            let mut pairs = 0u8;
+            let cs = cap_sq as isize;
+            for &rd in &RAYS {
+                let r1 = (cs + rd) as usize;
+                let r2 = (cs + 2 * rd) as usize;
+                if *cells.get_unchecked(r1) == op
+                    && *cells.get_unchecked(r2) == op
+                    && *cells.get_unchecked((cs + 3 * rd) as usize) == me
+                {
+                    removed[nrem] = r1;
+                    removed[nrem + 1] = r2;
+                    nrem += 2;
+                    pairs += 1;
+                }
+            }
+            if base_caps + pairs >= 5 {
+                return true;
+            }
+            // Check whether EVERY five through `last_s` is broken once `removed[..nrem]` are cleared.
+            let mut all_broken = true;
+            for fi in 0..n_fives {
+                let (d, lo, hi) = five_lines[fi];
+                let step = *DIR.get_unchecked(d);
+                let mut run = 0isize;
+                let mut still_five = false;
+                for k in lo..=hi {
+                    let sq = (ls + k * step) as usize;
+                    let mut is_rem = false;
+                    for ri in 0..nrem {
+                        if removed[ri] == sq {
+                            is_rem = true;
                             break;
                         }
                     }
-                    if all_broken {
-                        return true;
+                    if is_rem {
+                        run = 0;
+                    } else {
+                        run += 1;
+                        if run >= 5 {
+                            still_five = true;
+                            break;
+                        }
                     }
                 }
+                if still_five {
+                    all_broken = false;
+                    break;
+                }
             }
-        }
-        false
+            all_broken
+        })
     }
 
     /// Fast check whether legal move `s` (known to be in `five_set[player]` with

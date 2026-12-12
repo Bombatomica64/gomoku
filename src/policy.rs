@@ -89,8 +89,10 @@ pub struct Policy {
     raw: [Vec<i16>; 2],
     /// Packed per-key word for fast `score_and_caps`:
     /// - when `raw_fits_12` is true (always for `nets/policy.bin`):
-    ///   bits 0..12 signed `raw[me][k]`, bits 12..24 4-bit `(my_caps, op_caps, my_thr)`,
-    ///   bits 24..32 `ord_pat_key[me][k]` (`0..=60`).
+    ///   bits 0..12 signed `raw[me][k]`, bits 12..14 `my_caps` (0..=2),
+    ///   bits 14..16 `op_caps` (0..=2), bits 16..18 `my_thr` (0..=2),
+    ///   bits 18..24 `ord_pat_key[me][k]` (0..=60),
+    ///   bits 24..27 `pat_r_me` (0..=6), bits 27..30 `pat_r_op` (0..=6).
     /// - otherwise: bits 0..16 `raw[me][k]`, bits 16..28 `(my_caps, op_caps, my_thr)`.
     raw_packed: [Vec<u32>; 2],
     raw_fits_12: bool,
@@ -147,7 +149,8 @@ impl Policy {
     }
 
     /// Combined policy score, capture/threat counts, line-pattern order score, and full `(p4_me, p4_op)`
-    /// `(pol_score, n_my, n_op, n_thr, ord_pat_sum, p4_me, p4_op)` from the cell's 4 line keys alone.
+    /// `(pol_score, n_my, n_op, n_thr, ord_pat_sum, p4_me, p4_op)` from 4 `raw_packed` loads alone
+    /// (zero `capture_scan`, zero `pat_r_packed` loads, zero extra cache misses).
     #[inline(always)]
     pub fn score_and_caps(&self, b: &Board, ci: usize, me: usize, op: usize, cap0: i32) -> (i32, usize, usize, usize, i32, u8, u8) {
         let rp = &self.raw_packed[me];
@@ -160,42 +163,78 @@ impl Policy {
                 *rp.get_unchecked(k[3] as usize),
             )
         };
-        let (p4_0, p4_1) = b.p4_pair_full(ci);
-        let (p4_me, p4_op) = if me == 0 { (p4_0, p4_1) } else { (p4_1, p4_0) };
-        let mut s = unsafe { *self.combo.get_unchecked(p4_me as usize * NP4 + p4_op as usize) };
-        let (caps_bits, n_my, n_op, n_thr, ord_pat) = if self.raw_fits_12 {
-            s += (((p0 as i32) << 20) >> 20)
+        if self.raw_fits_12 {
+            let any = p0 | p1 | p2 | p3;
+            let (p4_me, p4_op) = if any & 0x3F00_0000 == 0 {
+                (0u8, 0u8)
+            } else {
+                let cf = crate::pattern::tables().combo_fast.as_ptr();
+                let p4_me = if any & 0x0700_0000 == 0 {
+                    0
+                } else {
+                    let idx = (((p0 >> 24) & 7) << 9)
+                        | (((p1 >> 24) & 7) << 6)
+                        | (((p2 >> 24) & 7) << 3)
+                        | ((p3 >> 24) & 7);
+                    unsafe { *cf.add(idx as usize) }
+                };
+                let p4_op = if any & 0x3800_0000 == 0 {
+                    0
+                } else {
+                    let idx = (((p0 >> 27) & 7) << 9)
+                        | (((p1 >> 27) & 7) << 6)
+                        | (((p2 >> 27) & 7) << 3)
+                        | ((p3 >> 27) & 7);
+                    unsafe { *cf.add(idx as usize) }
+                };
+                (p4_me, p4_op)
+            };
+            let mut s = unsafe { *self.combo.get_unchecked(p4_me as usize * NP4 + p4_op as usize) }
+                + (((p0 as i32) << 20) >> 20)
                 + (((p1 as i32) << 20) >> 20)
                 + (((p2 as i32) << 20) >> 20)
                 + (((p3 as i32) << 20) >> 20);
-            let hi = (p0 >> 12) + (p1 >> 12) + (p2 >> 12) + (p3 >> 12);
-            (
-                hi & 0xFFF,
-                (hi & 0xF) as usize,
-                ((hi >> 4) & 0xF) as usize,
-                ((hi >> 8) & 0xF) as usize,
-                (hi >> 12) as i32,
-            )
-        } else {
-            s += (p0 as i16 as i32) + (p1 as i16 as i32) + (p2 as i16 as i32) + (p3 as i16 as i32);
-            let csum = (p0 >> 16) + (p1 >> 16) + (p2 >> 16) + (p3 >> 16);
-            let op_tab = &crate::pattern::tables().ord_pat_key[me];
-            let ord_pat = unsafe {
-                *op_tab.get_unchecked(k[0] as usize) as i32
-                    + *op_tab.get_unchecked(k[1] as usize) as i32
-                    + *op_tab.get_unchecked(k[2] as usize) as i32
-                    + *op_tab.get_unchecked(k[3] as usize) as i32
+            let ord_pat = (((p0 >> 18) & 63) + ((p1 >> 18) & 63) + ((p2 >> 18) & 63) + ((p3 >> 18) & 63)) as i32;
+            let (n_my, n_op, n_thr) = if any & 0x0003_F000 == 0 {
+                if b.rules.captures {
+                    s += cap0;
+                }
+                (0, 0, 0)
+            } else {
+                let n_my = (((p0 >> 12) & 3) + ((p1 >> 12) & 3) + ((p2 >> 12) & 3) + ((p3 >> 12) & 3)) as usize;
+                let n_op = (((p0 >> 14) & 3) + ((p1 >> 14) & 3) + ((p2 >> 14) & 3) + ((p3 >> 14) & 3)) as usize;
+                let n_thr = (((p0 >> 16) & 3) + ((p1 >> 16) & 3) + ((p2 >> 16) & 3) + ((p3 >> 16) & 3)) as usize;
+                if b.rules.captures {
+                    s += unsafe {
+                        *self.mycap.get_unchecked(cap_index(n_my, b.captures[me]) as usize)
+                            + *self.opcap.get_unchecked(cap_index(n_op, b.captures[op]) as usize)
+                            + *self.thr.get_unchecked(cap_index(n_thr, b.captures[me]) as usize)
+                    };
+                }
+                (n_my, n_op, n_thr)
             };
-            (
-                csum,
-                (csum & 0xF) as usize,
-                ((csum >> 4) & 0xF) as usize,
-                ((csum >> 8) & 0xF) as usize,
-                ord_pat,
-            )
+            return (s, n_my, n_op, n_thr, ord_pat, p4_me, p4_op);
+        }
+        let (p4_0, p4_1) = b.p4_pair_full(ci);
+        let (p4_me, p4_op) = if me == 0 { (p4_0, p4_1) } else { (p4_1, p4_0) };
+        let mut s = unsafe { *self.combo.get_unchecked(p4_me as usize * NP4 + p4_op as usize) }
+            + (p0 as i16 as i32)
+            + (p1 as i16 as i32)
+            + (p2 as i16 as i32)
+            + (p3 as i16 as i32);
+        let csum = (p0 >> 16) + (p1 >> 16) + (p2 >> 16) + (p3 >> 16);
+        let op_tab = &crate::pattern::tables().ord_pat_key[me];
+        let ord_pat = unsafe {
+            *op_tab.get_unchecked(k[0] as usize) as i32
+                + *op_tab.get_unchecked(k[1] as usize) as i32
+                + *op_tab.get_unchecked(k[2] as usize) as i32
+                + *op_tab.get_unchecked(k[3] as usize) as i32
         };
+        let n_my = (csum & 0xF) as usize;
+        let n_op = ((csum >> 4) & 0xF) as usize;
+        let n_thr = ((csum >> 8) & 0xF) as usize;
         if b.rules.captures {
-            if caps_bits == 0 {
+            if csum == 0 {
                 s += cap0;
             } else {
                 s += unsafe {
@@ -224,6 +263,7 @@ impl Policy {
             [false, true].map(|white| (0..LINE).map(|k| line[rel_key(k as u16, white) as usize]).collect());
         let tabs = crate::pattern::tables();
         let cap_tab = &tabs.cap_info;
+        let pr_tab = &tabs.pat_r_packed;
         let raw_packed: [Vec<u32>; 2] = [0usize, 1usize].map(|me| {
             let ord_tab = &tabs.ord_pat_key[me];
             (0..LINE)
@@ -234,10 +274,21 @@ impl Policy {
                     } else {
                         (((ci >> 2) & 3) as u32, (ci & 3) as u32, ((ci >> 6) & 3) as u32)
                     };
-                    let caps = my_c | (op_c << 4) | (my_t << 8);
                     if raw_fits_12 {
-                        ((raw[me][k] as u32) & 0xFFF) | (caps << 12) | ((ord_tab[k] as u32) << 24)
+                        let pr = pr_tab[k];
+                        let (pr_me, pr_op) = if me == 0 {
+                            ((pr & 7) as u32, ((pr >> 4) & 7) as u32)
+                        } else {
+                            (((pr >> 4) & 7) as u32, (pr & 7) as u32)
+                        };
+                        let caps6 = my_c | (op_c << 2) | (my_t << 4);
+                        ((raw[me][k] as u32) & 0xFFF)
+                            | (caps6 << 12)
+                            | ((ord_tab[k] as u32) << 18)
+                            | (pr_me << 24)
+                            | (pr_op << 27)
                     } else {
+                        let caps = my_c | (op_c << 4) | (my_t << 8);
                         (raw[me][k] as u16 as u32) | (caps << 16)
                     }
                 })

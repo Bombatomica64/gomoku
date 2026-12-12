@@ -1234,6 +1234,7 @@ impl Acc {
                     for &(s, _, _, _) in &q[split..] {
                         Self::or_star(&mut m_last, s as usize);
                     }
+                    let single_anc = if split == 1 && dirty_empty { Some(q[0]) } else { None };
                     let mut has_anc = false;
                     let mut has_rem = false;
                     let mut m_anc = self.dirty[p];
@@ -1253,7 +1254,21 @@ impl Acc {
                     }
                     self.dirty[p] = remain_dirty;
                     if has_anc {
-                        self.commit_gmn4_mask(net, p, cells, keys, &commit_mask);
+                        if let Some((sp, old_sp, new_sp, _)) = single_anc {
+                            if old_sp != new_sp {
+                                self.commit_gmn4_stone(
+                                    net,
+                                    p,
+                                    cells,
+                                    keys,
+                                    sp as usize,
+                                    (old_sp ^ new_sp) as u16,
+                                    Some(&m_last),
+                                );
+                            }
+                        } else {
+                            self.commit_gmn4_mask(net, p, cells, keys, &commit_mask);
+                        }
                     }
                     let mut tmp_regions = self.region_i16[p];
                     if last_len == 1 {
@@ -1279,6 +1294,13 @@ impl Acc {
                     return net.head_regions_i16(&tmp_regions, own, opp);
                 }
             }
+            if self.pending[p].len() == 1 && self.dirty[p].iter().all(|&w| w == 0) {
+                let (sp, old_sp, new_sp, _) = self.pending[p].pop().unwrap();
+                if old_sp != new_sp {
+                    self.commit_gmn4_stone(net, p, cells, keys, sp as usize, (old_sp ^ new_sp) as u16, None);
+                }
+                return net.head_regions_i16(&self.region_i16[p], own, opp);
+            }
             self.flush_pending(p);
             let mask = self.dirty[p];
             self.dirty[p] = [0u64; BS_WORDS];
@@ -1289,6 +1311,219 @@ impl Acc {
         }
         let pools = self.pool(net, p, cells, keys);
         net.head(pools, own, opp)
+    }
+
+    #[inline]
+    fn commit_gmn4_stone(
+        &mut self,
+        net: &Net,
+        p: usize,
+        cells: &[u8],
+        keys: &[[u16; 4]],
+        s: usize,
+        diff: u16,
+        skip: Option<&[u64; BS_WORDS]>,
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        if net.avx512 {
+            // SAFETY: AVX-512F+BW+VL detected in Net::new.
+            match skip {
+                None => unsafe { self.gmn4_commit_stone_avx512::<false>(net, p, cells, keys, s, diff, &[0; BS_WORDS]) },
+                Some(sk) => unsafe { self.gmn4_commit_stone_avx512::<true>(net, p, cells, keys, s, diff, sk) },
+            }
+            return;
+        }
+        let mut mask = [0u64; BS_WORDS];
+        Self::or_star(&mut mask, s);
+        if let Some(sk) = skip {
+            for w in 0..BS_WORDS {
+                mask[w] &= !sk[w];
+            }
+        }
+        self.commit_gmn4_mask(net, p, cells, keys, &mask);
+    }
+
+    /// Ray-walking single-stone commit (AVX-512): skips bitmask scan, `last_center`/`last_keys`
+    /// loads, and blocked views (`seen_p && seen_op` only updates `last_keys[cu][d]`).
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+    unsafe fn gmn4_commit_stone_avx512<const SKIP_MASK: bool>(
+        &mut self,
+        net: &Net,
+        p: usize,
+        cells: &[u8],
+        keys: &[[u16; 4]],
+        s: usize,
+        diff: u16,
+        skip: &[u64; BS_WORDS],
+    ) {
+        use std::arch::x86_64::*;
+        let regions = &mut self.region_i16[p];
+        let pre = &mut self.pre[p];
+        let last_center = &mut self.last_center[p];
+        let last_keys = &mut self.last_keys[p];
+        let vp_ptr = net.view_packed.as_ptr();
+        let sh0 = (p * 16) as u32;
+        let sh1 = ((1 - p) * 16) as u32;
+        let e_ptr = net.e.as_ptr();
+        let zero = _mm512_setzero_si512();
+        let qv = _mm512_set1_epi16(Q as i16);
+        let bias = _mm512_loadu_si512(net.cell_bias.as_ptr() as *const __m512i);
+        let p_stone = (p + 1) as u8;
+        let op_stone = (2 - p) as u8;
+        let base0_lut = if p == 0 {
+            [0usize, SIDE * SIDE, 2 * SIDE * SIDE]
+        } else {
+            [0usize, 2 * SIDE * SIDE, SIDE * SIDE]
+        };
+        let base1_lut = if p == 0 {
+            [VIEW_ROWS, VIEW_ROWS + 2 * SIDE * SIDE, VIEW_ROWS + SIDE * SIDE]
+        } else {
+            [VIEW_ROWS, VIEW_ROWS + SIDE * SIDE, VIEW_ROWS + 2 * SIDE * SIDE]
+        };
+
+        // 1. Center cell `s` itself (if not skipped).
+        if !SKIP_MASK || ((*skip.get_unchecked(s >> 6) >> (s & 63)) & 1 == 0) {
+            crate::stat!(crate::stats::DIRTY, 1);
+            let center = *cells.get_unchecked(s);
+            let cur_k = *keys.get_unchecked(s);
+            let base0 = *base0_lut.get_unchecked(center as usize);
+            let base1 = *base1_lut.get_unchecked(center as usize);
+            let p0 = *vp_ptr.add(cur_k[0] as usize);
+            let p1 = *vp_ptr.add(cur_k[1] as usize);
+            let p2 = *vp_ptr.add(cur_k[2] as usize);
+            let p3 = *vp_ptr.add(cur_k[3] as usize);
+            let s01 = _mm512_add_epi16(
+                _mm512_load_si512(e_ptr.add(base0 + ((p0 >> sh0) & 0xFFFF) as usize) as *const __m512i),
+                _mm512_load_si512(e_ptr.add(base1 + ((p0 >> sh1) & 0xFFFF) as usize) as *const __m512i),
+            );
+            let s23 = _mm512_add_epi16(
+                _mm512_load_si512(e_ptr.add(base0 + ((p1 >> sh0) & 0xFFFF) as usize) as *const __m512i),
+                _mm512_load_si512(e_ptr.add(base1 + ((p1 >> sh1) & 0xFFFF) as usize) as *const __m512i),
+            );
+            let s45 = _mm512_add_epi16(
+                _mm512_load_si512(e_ptr.add(base0 + ((p2 >> sh0) & 0xFFFF) as usize) as *const __m512i),
+                _mm512_load_si512(e_ptr.add(base1 + ((p2 >> sh1) & 0xFFFF) as usize) as *const __m512i),
+            );
+            let s67 = _mm512_add_epi16(
+                _mm512_load_si512(e_ptr.add(base0 + ((p3 >> sh0) & 0xFFFF) as usize) as *const __m512i),
+                _mm512_load_si512(e_ptr.add(base1 + ((p3 >> sh1) & 0xFFFF) as usize) as *const __m512i),
+            );
+            let v = _mm512_add_epi16(bias, _mm512_add_epi16(_mm512_add_epi16(s01, s23), _mm512_add_epi16(s45, s67)));
+            let clipped = _mm512_min_epi16(_mm512_max_epi16(v, zero), qv);
+            let pre_ptr = pre.as_mut_ptr().add(s) as *mut __m512i;
+            let old_g = _mm512_min_epi16(_mm512_max_epi16(_mm512_load_si512(pre_ptr), zero), qv);
+            let rp = regions.as_mut_ptr().add(*REGION_LUT.get_unchecked(s) as usize) as *mut __m512i;
+            _mm512_store_si512(rp, _mm512_add_epi16(_mm512_load_si512(rp), _mm512_sub_epi16(clipped, old_g)));
+            _mm512_store_si512(pre_ptr, v);
+            *last_center.get_unchecked_mut(s) = center;
+            *last_keys.get_unchecked_mut(s) = cur_k;
+        }
+
+        // 2. Walk the 8 rays outward from `s` (distances 1..=4).
+        let si = s as isize;
+        let dirs = crate::board::DIR;
+        for d in 0..4usize {
+            let off = *dirs.get_unchecked(d);
+            // Negative ray: c = s - k*off, slot 2*(k+3)
+            let mut c = si;
+            let mut seen_p = false;
+            let mut seen_op = false;
+            for k in 1..=4isize {
+                c -= off;
+                let cu = c as usize;
+                let center = *cells.get_unchecked(cu);
+                if center == crate::pattern::WALL {
+                    break;
+                }
+                if SKIP_MASK && ((*skip.get_unchecked(cu >> 6) >> (cu & 63)) & 1 != 0) {
+                    seen_p |= center == p_stone;
+                    seen_op |= center == op_stone;
+                    continue;
+                }
+                let ck = *keys.get_unchecked(cu).get_unchecked(d);
+                let ok = ck ^ (diff << (2 * (k + 3)));
+                debug_assert_eq!(*last_center.get_unchecked(cu), center);
+                debug_assert_eq!(*last_keys.get_unchecked(cu).get_unchecked(d), ok);
+                *last_keys.get_unchecked_mut(cu).get_unchecked_mut(d) = ck;
+                if !(seen_p && seen_op) {
+                    crate::stat!(crate::stats::DIRTY, 1);
+                    let cpack = *vp_ptr.add(ck as usize);
+                    let opack = *vp_ptr.add(ok as usize);
+                    let pre_ptr = pre.as_mut_ptr().add(cu) as *mut __m512i;
+                    let old_pre = _mm512_load_si512(pre_ptr);
+                    let old_g = _mm512_min_epi16(_mm512_max_epi16(old_pre, zero), qv);
+                    let mut v = old_pre;
+                    if !seen_op {
+                        let base0 = *base0_lut.get_unchecked(center as usize);
+                        let nr = _mm512_load_si512(e_ptr.add(base0 + ((cpack >> sh0) & 0xFFFF) as usize) as *const __m512i);
+                        let or = _mm512_load_si512(e_ptr.add(base0 + ((opack >> sh0) & 0xFFFF) as usize) as *const __m512i);
+                        v = _mm512_add_epi16(v, _mm512_sub_epi16(nr, or));
+                    }
+                    if !seen_p {
+                        let base1 = *base1_lut.get_unchecked(center as usize);
+                        let nr = _mm512_load_si512(e_ptr.add(base1 + ((cpack >> sh1) & 0xFFFF) as usize) as *const __m512i);
+                        let or = _mm512_load_si512(e_ptr.add(base1 + ((opack >> sh1) & 0xFFFF) as usize) as *const __m512i);
+                        v = _mm512_add_epi16(v, _mm512_sub_epi16(nr, or));
+                    }
+                    let clipped = _mm512_min_epi16(_mm512_max_epi16(v, zero), qv);
+                    let rp = regions.as_mut_ptr().add(*REGION_LUT.get_unchecked(cu) as usize) as *mut __m512i;
+                    _mm512_store_si512(rp, _mm512_add_epi16(_mm512_load_si512(rp), _mm512_sub_epi16(clipped, old_g)));
+                    _mm512_store_si512(pre_ptr, v);
+                }
+                seen_p |= center == p_stone;
+                seen_op |= center == op_stone;
+            }
+            // Positive ray: c = s + k*off, slot 2*(4-k)
+            let mut c = si;
+            let mut seen_p = false;
+            let mut seen_op = false;
+            for k in 1..=4isize {
+                c += off;
+                let cu = c as usize;
+                let center = *cells.get_unchecked(cu);
+                if center == crate::pattern::WALL {
+                    break;
+                }
+                if SKIP_MASK && ((*skip.get_unchecked(cu >> 6) >> (cu & 63)) & 1 != 0) {
+                    seen_p |= center == p_stone;
+                    seen_op |= center == op_stone;
+                    continue;
+                }
+                let ck = *keys.get_unchecked(cu).get_unchecked(d);
+                let ok = ck ^ (diff << (2 * (4 - k)));
+                debug_assert_eq!(*last_center.get_unchecked(cu), center);
+                debug_assert_eq!(*last_keys.get_unchecked(cu).get_unchecked(d), ok);
+                *last_keys.get_unchecked_mut(cu).get_unchecked_mut(d) = ck;
+                if !(seen_p && seen_op) {
+                    crate::stat!(crate::stats::DIRTY, 1);
+                    let cpack = *vp_ptr.add(ck as usize);
+                    let opack = *vp_ptr.add(ok as usize);
+                    let pre_ptr = pre.as_mut_ptr().add(cu) as *mut __m512i;
+                    let old_pre = _mm512_load_si512(pre_ptr);
+                    let old_g = _mm512_min_epi16(_mm512_max_epi16(old_pre, zero), qv);
+                    let mut v = old_pre;
+                    if !seen_op {
+                        let base0 = *base0_lut.get_unchecked(center as usize);
+                        let nr = _mm512_load_si512(e_ptr.add(base0 + ((cpack >> sh0) & 0xFFFF) as usize) as *const __m512i);
+                        let or = _mm512_load_si512(e_ptr.add(base0 + ((opack >> sh0) & 0xFFFF) as usize) as *const __m512i);
+                        v = _mm512_add_epi16(v, _mm512_sub_epi16(nr, or));
+                    }
+                    if !seen_p {
+                        let base1 = *base1_lut.get_unchecked(center as usize);
+                        let nr = _mm512_load_si512(e_ptr.add(base1 + ((cpack >> sh1) & 0xFFFF) as usize) as *const __m512i);
+                        let or = _mm512_load_si512(e_ptr.add(base1 + ((opack >> sh1) & 0xFFFF) as usize) as *const __m512i);
+                        v = _mm512_add_epi16(v, _mm512_sub_epi16(nr, or));
+                    }
+                    let clipped = _mm512_min_epi16(_mm512_max_epi16(v, zero), qv);
+                    let rp = regions.as_mut_ptr().add(*REGION_LUT.get_unchecked(cu) as usize) as *mut __m512i;
+                    _mm512_store_si512(rp, _mm512_add_epi16(_mm512_load_si512(rp), _mm512_sub_epi16(clipped, old_g)));
+                    _mm512_store_si512(pre_ptr, v);
+                }
+                seen_p |= center == p_stone;
+                seen_op |= center == op_stone;
+            }
+        }
     }
 
     #[inline]
