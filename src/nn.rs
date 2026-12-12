@@ -591,8 +591,6 @@ impl Net {
         debug_assert!(self.w2.len() >= H);
 
         let vnorm = _mm512_set1_ps(1.0 / (POOL_DIV * Q as f32));
-        let vzero = _mm512_setzero_ps();
-        let vone = _mm512_set1_ps(1.0);
 
         let mut rf = [[0.0f32; D]; 9];
         let mut g0 = _mm512_setzero_si512();
@@ -607,10 +605,26 @@ impl Net {
             _mm512_storeu_ps(fp, _mm512_mul_ps(_mm512_cvtepi32_ps(i0), vnorm));
             _mm512_storeu_ps(fp.add(16), _mm512_mul_ps(_mm512_cvtepi32_ps(i1), vnorm));
         }
-        let mut global = [0i32; D];
-        _mm512_storeu_si512(global.as_mut_ptr() as *mut __m512i, g0);
-        _mm512_storeu_si512(global.as_mut_ptr().add(16) as *mut __m512i, g1);
+        self.head_gmn4_k16_h64_avx512_core(&rf, g0, g1, own, opp)
+    }
 
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,fma")]
+    #[inline]
+    unsafe fn head_gmn4_k16_h64_avx512_core(
+        &self,
+        rf: &[[f32; D]; 9],
+        g0: std::arch::x86_64::__m512i,
+        g1: std::arch::x86_64::__m512i,
+        own: u8,
+        opp: u8,
+    ) -> f32 {
+        use std::arch::x86_64::*;
+        const K: usize = 16;
+        const H: usize = 64;
+        let vnorm = _mm512_set1_ps(1.0 / (POOL_DIV * Q as f32));
+        let vzero = _mm512_setzero_ps();
+        let vone = _mm512_set1_ps(1.0);
         let rw_ptr = self.rw_al.as_ptr() as *const f32;
         let rb_ptr = self.rb_al.as_ptr() as *const f32;
         let mut reg_out = [[0.0f32; K]; 9];
@@ -694,23 +708,26 @@ impl Net {
             }
         }
 
-        let norm = 1.0 / (POOL_DIV * Q as f32);
-        let mut gnz0 = _mm512_cmpneq_epi32_mask(g0, _mm512_setzero_si512());
+        let mut global = [0.0f32; D];
+        _mm512_storeu_ps(global.as_mut_ptr(), _mm512_mul_ps(_mm512_cvtepi32_ps(g0), vnorm));
+        _mm512_storeu_ps(global.as_mut_ptr().add(16), _mm512_mul_ps(_mm512_cvtepi32_ps(g1), vnorm));
+        let izero = _mm512_setzero_si512();
+        let mut gnz0 = _mm512_cmpneq_epi32_mask(g0, izero);
         while gnz0 != 0 {
             let i = gnz0.trailing_zeros() as usize;
             gnz0 &= gnz0 - 1;
-            let vx = _mm512_set1_ps(*global.get_unchecked(i) as f32 * norm);
+            let vx = _mm512_set1_ps(*global.get_unchecked(i));
             let wp = w1t_ptr.add(i * H);
             a0 = _mm512_fmadd_ps(_mm512_load_ps(wp), vx, a0);
             a1 = _mm512_fmadd_ps(_mm512_load_ps(wp.add(16)), vx, a1);
             a2 = _mm512_fmadd_ps(_mm512_load_ps(wp.add(32)), vx, a2);
             a3 = _mm512_fmadd_ps(_mm512_load_ps(wp.add(48)), vx, a3);
         }
-        let mut gnz1 = _mm512_cmpneq_epi32_mask(g1, _mm512_setzero_si512());
+        let mut gnz1 = _mm512_cmpneq_epi32_mask(g1, izero);
         while gnz1 != 0 {
             let i = 16 + gnz1.trailing_zeros() as usize;
             gnz1 &= gnz1 - 1;
-            let vx = _mm512_set1_ps(*global.get_unchecked(i) as f32 * norm);
+            let vx = _mm512_set1_ps(*global.get_unchecked(i));
             let wp = w1t_ptr.add(i * H);
             a0 = _mm512_fmadd_ps(_mm512_load_ps(wp), vx, a0);
             a1 = _mm512_fmadd_ps(_mm512_load_ps(wp.add(16)), vx, a1);
@@ -777,8 +794,6 @@ impl Net {
         debug_assert!(self.w2.len() >= H);
 
         let vnorm = _mm512_set1_ps(1.0 / (POOL_DIV * Q as f32));
-        let vzero = _mm512_setzero_ps();
-        let vone = _mm512_set1_ps(1.0);
 
         // Convert all 9 region pools to f32 and accumulate global sum in i32.
         let mut rf = [[0.0f32; D]; 9];
@@ -794,133 +809,7 @@ impl Net {
             _mm512_storeu_ps(fp, _mm512_mul_ps(_mm512_cvtepi32_ps(i0), vnorm));
             _mm512_storeu_ps(fp.add(16), _mm512_mul_ps(_mm512_cvtepi32_ps(i1), vnorm));
         }
-        let mut global = [0i32; D];
-        _mm512_storeu_si512(global.as_mut_ptr() as *mut __m512i, g0);
-        _mm512_storeu_si512(global.as_mut_ptr().add(16) as *mut __m512i, g1);
-
-        let rw_ptr = self.rw_al.as_ptr() as *const f32;
-        let rb_ptr = self.rb_al.as_ptr() as *const f32;
-        let mut reg_out = [[0.0f32; K]; 9];
-
-        // Type 0: 4 corner regions (0, 2, 6, 8) batched together.
-        {
-            let b = _mm512_load_ps(rb_ptr);
-            let (mut y0, mut y2, mut y6, mut y8) = (b, b, b, b);
-            let wbase = rw_ptr;
-            for i in 0..D {
-                let w = _mm512_load_ps(wbase.add(i * K));
-                y0 = _mm512_fmadd_ps(w, _mm512_set1_ps(*rf[0].get_unchecked(i)), y0);
-                y2 = _mm512_fmadd_ps(w, _mm512_set1_ps(*rf[2].get_unchecked(i)), y2);
-                y6 = _mm512_fmadd_ps(w, _mm512_set1_ps(*rf[6].get_unchecked(i)), y6);
-                y8 = _mm512_fmadd_ps(w, _mm512_set1_ps(*rf[8].get_unchecked(i)), y8);
-            }
-            _mm512_storeu_ps(reg_out[0].as_mut_ptr(), _mm512_min_ps(_mm512_max_ps(y0, vzero), vone));
-            _mm512_storeu_ps(reg_out[2].as_mut_ptr(), _mm512_min_ps(_mm512_max_ps(y2, vzero), vone));
-            _mm512_storeu_ps(reg_out[6].as_mut_ptr(), _mm512_min_ps(_mm512_max_ps(y6, vzero), vone));
-            _mm512_storeu_ps(reg_out[8].as_mut_ptr(), _mm512_min_ps(_mm512_max_ps(y8, vzero), vone));
-        }
-
-        // Type 1: 4 edge regions (1, 3, 5, 7) batched together.
-        {
-            let b = _mm512_load_ps(rb_ptr.add(K));
-            let (mut y1, mut y3, mut y5, mut y7) = (b, b, b, b);
-            let wbase = rw_ptr.add(D * K);
-            for i in 0..D {
-                let w = _mm512_load_ps(wbase.add(i * K));
-                y1 = _mm512_fmadd_ps(w, _mm512_set1_ps(*rf[1].get_unchecked(i)), y1);
-                y3 = _mm512_fmadd_ps(w, _mm512_set1_ps(*rf[3].get_unchecked(i)), y3);
-                y5 = _mm512_fmadd_ps(w, _mm512_set1_ps(*rf[5].get_unchecked(i)), y5);
-                y7 = _mm512_fmadd_ps(w, _mm512_set1_ps(*rf[7].get_unchecked(i)), y7);
-            }
-            _mm512_storeu_ps(reg_out[1].as_mut_ptr(), _mm512_min_ps(_mm512_max_ps(y1, vzero), vone));
-            _mm512_storeu_ps(reg_out[3].as_mut_ptr(), _mm512_min_ps(_mm512_max_ps(y3, vzero), vone));
-            _mm512_storeu_ps(reg_out[5].as_mut_ptr(), _mm512_min_ps(_mm512_max_ps(y5, vzero), vone));
-            _mm512_storeu_ps(reg_out[7].as_mut_ptr(), _mm512_min_ps(_mm512_max_ps(y7, vzero), vone));
-        }
-
-        // Type 2: centre region (4).
-        {
-            let mut y4 = _mm512_load_ps(rb_ptr.add(2 * K));
-            let wbase = rw_ptr.add(2 * D * K);
-            for i in 0..D {
-                let w = _mm512_load_ps(wbase.add(i * K));
-                y4 = _mm512_fmadd_ps(w, _mm512_set1_ps(*rf[4].get_unchecked(i)), y4);
-            }
-            _mm512_storeu_ps(reg_out[4].as_mut_ptr(), _mm512_min_ps(_mm512_max_ps(y4, vzero), vone));
-        }
-
-        // Hidden layer: 64 outputs in 4 zmm registers, single pass over nonzero inputs
-        // in the exact same order as `head_gmn4_fma`: captures, regions 0..9, global.
-        let b1_ptr = self.b1_al.as_ptr() as *const f32;
-        let w1t_ptr = self.w1t_al.as_ptr() as *const f32;
-        let mut a0 = _mm512_load_ps(b1_ptr);
-        let mut a1 = _mm512_load_ps(b1_ptr.add(16));
-        let mut a2 = _mm512_load_ps(b1_ptr.add(32));
-        let mut a3 = _mm512_load_ps(b1_ptr.add(48));
-
-        // Two one-hot capture rows (x = 1.0 -> simple add, exact match to mul_add(w, 1.0, a)).
-        let caps = D + 9 * K;
-        for row in [caps + own.min(4) as usize, caps + 5 + opp.min(4) as usize] {
-            let wp = w1t_ptr.add(row * H);
-            a0 = _mm512_add_ps(_mm512_load_ps(wp), a0);
-            a1 = _mm512_add_ps(_mm512_load_ps(wp.add(16)), a1);
-            a2 = _mm512_add_ps(_mm512_load_ps(wp.add(32)), a2);
-            a3 = _mm512_add_ps(_mm512_load_ps(wp.add(48)), a3);
-        }
-
-        // Region outputs (using AVX-512 nonzero bitmask to skip zero lanes branchlessly).
-        for r in 0..9 {
-            let rv = _mm512_loadu_ps(reg_out[r].as_ptr());
-            let mut nz = _mm512_cmp_ps_mask::<_CMP_NEQ_OQ>(rv, vzero);
-            let base_row = D + r * K;
-            while nz != 0 {
-                let j = nz.trailing_zeros() as usize;
-                nz &= nz - 1;
-                let vx = _mm512_set1_ps(*reg_out[r].get_unchecked(j));
-                let wp = w1t_ptr.add((base_row + j) * H);
-                a0 = _mm512_fmadd_ps(_mm512_load_ps(wp), vx, a0);
-                a1 = _mm512_fmadd_ps(_mm512_load_ps(wp.add(16)), vx, a1);
-                a2 = _mm512_fmadd_ps(_mm512_load_ps(wp.add(32)), vx, a2);
-                a3 = _mm512_fmadd_ps(_mm512_load_ps(wp.add(48)), vx, a3);
-            }
-        }
-
-        // Global pool.
-        let norm = 1.0 / (POOL_DIV * Q as f32);
-        let mut gnz0 = _mm512_cmpneq_epi32_mask(g0, _mm512_setzero_si512());
-        while gnz0 != 0 {
-            let i = gnz0.trailing_zeros() as usize;
-            gnz0 &= gnz0 - 1;
-            let vx = _mm512_set1_ps(*global.get_unchecked(i) as f32 * norm);
-            let wp = w1t_ptr.add(i * H);
-            a0 = _mm512_fmadd_ps(_mm512_load_ps(wp), vx, a0);
-            a1 = _mm512_fmadd_ps(_mm512_load_ps(wp.add(16)), vx, a1);
-            a2 = _mm512_fmadd_ps(_mm512_load_ps(wp.add(32)), vx, a2);
-            a3 = _mm512_fmadd_ps(_mm512_load_ps(wp.add(48)), vx, a3);
-        }
-        let mut gnz1 = _mm512_cmpneq_epi32_mask(g1, _mm512_setzero_si512());
-        while gnz1 != 0 {
-            let i = 16 + gnz1.trailing_zeros() as usize;
-            gnz1 &= gnz1 - 1;
-            let vx = _mm512_set1_ps(*global.get_unchecked(i) as f32 * norm);
-            let wp = w1t_ptr.add(i * H);
-            a0 = _mm512_fmadd_ps(_mm512_load_ps(wp), vx, a0);
-            a1 = _mm512_fmadd_ps(_mm512_load_ps(wp.add(16)), vx, a1);
-            a2 = _mm512_fmadd_ps(_mm512_load_ps(wp.add(32)), vx, a2);
-            a3 = _mm512_fmadd_ps(_mm512_load_ps(wp.add(48)), vx, a3);
-        }
-
-        // Clamped output dot product.
-        a0 = _mm512_min_ps(_mm512_max_ps(a0, vzero), vone);
-        a1 = _mm512_min_ps(_mm512_max_ps(a1, vzero), vone);
-        a2 = _mm512_min_ps(_mm512_max_ps(a2, vzero), vone);
-        a3 = _mm512_min_ps(_mm512_max_ps(a3, vzero), vone);
-        let w2_ptr = self.w2_al.as_ptr() as *const f32;
-        let mut sum = _mm512_mul_ps(a0, _mm512_load_ps(w2_ptr));
-        sum = _mm512_fmadd_ps(a1, _mm512_load_ps(w2_ptr.add(16)), sum);
-        sum = _mm512_fmadd_ps(a2, _mm512_load_ps(w2_ptr.add(32)), sum);
-        sum = _mm512_fmadd_ps(a3, _mm512_load_ps(w2_ptr.add(48)), sum);
-        self.b2 + _mm512_reduce_add_ps(sum)
+        self.head_gmn4_k16_h64_avx512_core(&rf, g0, g1, own, opp)
     }
 
     /// Fast AVX2+FMA head for GMN4 region-pooling networks. Derives the global
@@ -1309,11 +1198,31 @@ impl Acc {
                     split -= 1;
                 }
                 if split < q.len() {
+                    let last_len = q.len() - split;
+                    if last_len == 1 && split == 0 && self.dirty[p].iter().all(|&w| w == 0) {
+                        let (s, old_st, new_st, _) = q[0];
+                        if old_st != new_st {
+                            let mut tmp_regions = self.region_i16[p];
+                            self.apply_gmn4_leaf_stone(
+                                net,
+                                p,
+                                cells,
+                                keys,
+                                s as usize,
+                                (old_st ^ new_st) as u16,
+                                None,
+                                &mut tmp_regions,
+                            );
+                            return net.head_regions_i16(&tmp_regions, own, opp);
+                        }
+                        return net.head_regions_i16(&self.region_i16[p], own, opp);
+                    }
                     let mut m_last = [0u64; BS_WORDS];
                     for &(s, _, _, _) in &q[split..] {
                         Self::or_star(&mut m_last, s as usize);
                     }
                     let mut has_anc = false;
+                    let mut has_rem = false;
                     let mut m_anc = self.dirty[p];
                     for &(s, _, _, _) in &q[..split] {
                         Self::or_star(&mut m_anc, s as usize);
@@ -1324,6 +1233,7 @@ impl Acc {
                         commit_mask[w] = m_anc[w] & !m_last[w];
                         remain_dirty[w] = m_anc[w] & m_last[w];
                         has_anc |= commit_mask[w] != 0;
+                        has_rem |= remain_dirty[w] != 0;
                     }
                     if split > 0 {
                         self.pending[p].drain(..split);
@@ -1333,7 +1243,26 @@ impl Acc {
                         self.commit_gmn4_mask(net, p, cells, keys, &commit_mask);
                     }
                     let mut tmp_regions = self.region_i16[p];
-                    self.apply_gmn4_leaf_mask(net, p, cells, keys, &m_last, &mut tmp_regions);
+                    if last_len == 1 {
+                        let (s, old_st, new_st, _) = self.pending[p][0];
+                        if old_st != new_st {
+                            let rem = if has_rem { Some(&remain_dirty) } else { None };
+                            self.apply_gmn4_leaf_stone(
+                                net,
+                                p,
+                                cells,
+                                keys,
+                                s as usize,
+                                (old_st ^ new_st) as u16,
+                                rem,
+                                &mut tmp_regions,
+                            );
+                        } else if has_rem {
+                            self.apply_gmn4_leaf_mask(net, p, cells, keys, &remain_dirty, &mut tmp_regions);
+                        }
+                    } else {
+                        self.apply_gmn4_leaf_mask(net, p, cells, keys, &m_last, &mut tmp_regions);
+                    }
                     return net.head_regions_i16(&tmp_regions, own, opp);
                 }
             }
@@ -1364,6 +1293,422 @@ impl Acc {
             return;
         }
         self.gmn4_mask_scalar::<true>(net, p, cells, keys, mask, None);
+    }
+
+    #[inline]
+    fn apply_gmn4_leaf_stone(
+        &mut self,
+        net: &Net,
+        p: usize,
+        cells: &[u8],
+        keys: &[[u16; 4]],
+        s: usize,
+        diff: u16,
+        rem: Option<&[u64; BS_WORDS]>,
+        out_regions: &mut [Line; 9],
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        if net.avx512 {
+            // SAFETY: AVX-512F+BW+VL detected in Net::new.
+            match rem {
+                None => unsafe { self.gmn4_leaf_stone_avx512::<false>(net, p, cells, keys, s, diff, &[0; BS_WORDS], out_regions) },
+                Some(rm) => unsafe { self.gmn4_leaf_stone_avx512::<true>(net, p, cells, keys, s, diff, rm, out_regions) },
+            }
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if net.avx2 && rem.is_none() {
+            // SAFETY: AVX2 detected in Net::new.
+            unsafe { self.gmn4_leaf_stone_avx2(net, p, cells, keys, s, diff, out_regions) };
+            return;
+        }
+        let mut mask = [0u64; BS_WORDS];
+        Self::or_star(&mut mask, s);
+        if let Some(rm) = rem {
+            for w in 0..BS_WORDS {
+                mask[w] |= rm[w];
+            }
+        }
+        self.apply_gmn4_leaf_mask(net, p, cells, keys, &mask, out_regions);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+    #[inline]
+    unsafe fn gmn4_leaf_dirty_cell_avx512(
+        &self,
+        net: &Net,
+        p: usize,
+        cells: &[u8],
+        keys: &[[u16; 4]],
+        c: usize,
+        regions: &mut [Line; 9],
+    ) {
+        use std::arch::x86_64::*;
+        let view_p = net.view[p].as_ptr();
+        let view_op = net.view[1 - p].as_ptr();
+        let e_ptr = net.e.as_ptr();
+        let zero = _mm512_setzero_si512();
+        let qv = _mm512_set1_epi16(Q as i16);
+        let p_stone = (p + 1) as u8;
+        let op_stone = (2 - p) as u8;
+
+        let center = *cells.get_unchecked(c);
+        let cur_k = *keys.get_unchecked(c);
+        let old_center = *self.last_center[p].get_unchecked(c);
+        let old_k = *self.last_keys[p].get_unchecked(c);
+        let rel0 = if center == 0 { 0 } else if center == p_stone { 1 } else { 2 };
+        let rel1 = if center == 0 { 0 } else if center == op_stone { 1 } else { 2 };
+        let base0 = rel0 * SIDE * SIDE;
+        let base1 = VIEW_ROWS + rel1 * SIDE * SIDE;
+
+        if center == old_center {
+            let mut dk = std::mem::transmute::<[u16; 4], u64>(cur_k)
+                ^ std::mem::transmute::<[u16; 4], u64>(old_k);
+            if dk == 0 {
+                return;
+            }
+            let mut delta = zero;
+            let mut changed = false;
+            while dk != 0 {
+                let d = (dk.trailing_zeros() >> 4) as usize;
+                dk &= !(0xFFFFu64 << (d << 4));
+                let ck = cur_k[d] as usize;
+                let ok = old_k[d] as usize;
+                let nv0 = *view_p.add(ck) as usize;
+                let ov0 = *view_p.add(ok) as usize;
+                if nv0 != ov0 {
+                    let nr = _mm512_load_si512(e_ptr.add(base0 + nv0) as *const __m512i);
+                    let or = _mm512_load_si512(e_ptr.add(base0 + ov0) as *const __m512i);
+                    delta = _mm512_add_epi16(delta, _mm512_sub_epi16(nr, or));
+                    changed = true;
+                }
+                let nv1 = *view_op.add(ck) as usize;
+                let ov1 = *view_op.add(ok) as usize;
+                if nv1 != ov1 {
+                    let nr = _mm512_load_si512(e_ptr.add(base1 + nv1) as *const __m512i);
+                    let or = _mm512_load_si512(e_ptr.add(base1 + ov1) as *const __m512i);
+                    delta = _mm512_add_epi16(delta, _mm512_sub_epi16(nr, or));
+                    changed = true;
+                }
+            }
+            if !changed {
+                return;
+            }
+            let v = _mm512_add_epi16(_mm512_load_si512(self.pre[p].as_ptr().add(c) as *const __m512i), delta);
+            let clipped = _mm512_min_epi16(_mm512_max_epi16(v, zero), qv);
+            let old_g = _mm512_load_si512(self.g[p].as_ptr().add(c) as *const __m512i);
+            let rp = regions.as_mut_ptr().add(*REGION_LUT.get_unchecked(c) as usize) as *mut __m512i;
+            _mm512_store_si512(rp, _mm512_add_epi16(_mm512_load_si512(rp), _mm512_sub_epi16(clipped, old_g)));
+        } else {
+            let bias = _mm512_loadu_si512(net.cell_bias.as_ptr() as *const __m512i);
+            let s01 = _mm512_add_epi16(
+                _mm512_load_si512(e_ptr.add(base0 + *view_p.add(cur_k[0] as usize) as usize) as *const __m512i),
+                _mm512_load_si512(e_ptr.add(base1 + *view_op.add(cur_k[0] as usize) as usize) as *const __m512i),
+            );
+            let s23 = _mm512_add_epi16(
+                _mm512_load_si512(e_ptr.add(base0 + *view_p.add(cur_k[1] as usize) as usize) as *const __m512i),
+                _mm512_load_si512(e_ptr.add(base1 + *view_op.add(cur_k[1] as usize) as usize) as *const __m512i),
+            );
+            let s45 = _mm512_add_epi16(
+                _mm512_load_si512(e_ptr.add(base0 + *view_p.add(cur_k[2] as usize) as usize) as *const __m512i),
+                _mm512_load_si512(e_ptr.add(base1 + *view_op.add(cur_k[2] as usize) as usize) as *const __m512i),
+            );
+            let s67 = _mm512_add_epi16(
+                _mm512_load_si512(e_ptr.add(base0 + *view_p.add(cur_k[3] as usize) as usize) as *const __m512i),
+                _mm512_load_si512(e_ptr.add(base1 + *view_op.add(cur_k[3] as usize) as usize) as *const __m512i),
+            );
+            let v = _mm512_add_epi16(bias, _mm512_add_epi16(_mm512_add_epi16(s01, s23), _mm512_add_epi16(s45, s67)));
+            let clipped = _mm512_min_epi16(_mm512_max_epi16(v, zero), qv);
+            let old_g = _mm512_load_si512(self.g[p].as_ptr().add(c) as *const __m512i);
+            let rp = regions.as_mut_ptr().add(*REGION_LUT.get_unchecked(c) as usize) as *mut __m512i;
+            _mm512_store_si512(rp, _mm512_add_epi16(_mm512_load_si512(rp), _mm512_sub_epi16(clipped, old_g)));
+        }
+    }
+
+    /// Ray-walking single-stone leaf update (AVX-512): skips bitmask iteration,
+    /// `last_center`/`last_keys` loads, and blocked views via early ray termination.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+    unsafe fn gmn4_leaf_stone_avx512<const HAS_REM: bool>(
+        &self,
+        net: &Net,
+        p: usize,
+        cells: &[u8],
+        keys: &[[u16; 4]],
+        s: usize,
+        diff: u16,
+        rem: &[u64; BS_WORDS],
+        regions: &mut [Line; 9],
+    ) {
+        use std::arch::x86_64::*;
+        let g = &self.g[p];
+        let pre = &self.pre[p];
+        let view_p = net.view[p].as_ptr();
+        let view_op = net.view[1 - p].as_ptr();
+        let e_ptr = net.e.as_ptr();
+        let zero = _mm512_setzero_si512();
+        let qv = _mm512_set1_epi16(Q as i16);
+        let bias = _mm512_loadu_si512(net.cell_bias.as_ptr() as *const __m512i);
+        let p_stone = (p + 1) as u8;
+        let op_stone = (2 - p) as u8;
+        let base0_lut = if p == 0 {
+            [0usize, SIDE * SIDE, 2 * SIDE * SIDE]
+        } else {
+            [0usize, 2 * SIDE * SIDE, SIDE * SIDE]
+        };
+        let base1_lut = if p == 0 {
+            [VIEW_ROWS, VIEW_ROWS + 2 * SIDE * SIDE, VIEW_ROWS + SIDE * SIDE]
+        } else {
+            [VIEW_ROWS, VIEW_ROWS + SIDE * SIDE, VIEW_ROWS + 2 * SIDE * SIDE]
+        };
+
+        // 1. Center cell `s` itself changed content -> full 8-row recompute (always exact even if in `rem`).
+        {
+            crate::stat!(crate::stats::DIRTY, 1);
+            let center = *cells.get_unchecked(s) as usize;
+            let cur_k = *keys.get_unchecked(s);
+            let base0 = *base0_lut.get_unchecked(center);
+            let base1 = *base1_lut.get_unchecked(center);
+            let s01 = _mm512_add_epi16(
+                _mm512_load_si512(e_ptr.add(base0 + *view_p.add(cur_k[0] as usize) as usize) as *const __m512i),
+                _mm512_load_si512(e_ptr.add(base1 + *view_op.add(cur_k[0] as usize) as usize) as *const __m512i),
+            );
+            let s23 = _mm512_add_epi16(
+                _mm512_load_si512(e_ptr.add(base0 + *view_p.add(cur_k[1] as usize) as usize) as *const __m512i),
+                _mm512_load_si512(e_ptr.add(base1 + *view_op.add(cur_k[1] as usize) as usize) as *const __m512i),
+            );
+            let s45 = _mm512_add_epi16(
+                _mm512_load_si512(e_ptr.add(base0 + *view_p.add(cur_k[2] as usize) as usize) as *const __m512i),
+                _mm512_load_si512(e_ptr.add(base1 + *view_op.add(cur_k[2] as usize) as usize) as *const __m512i),
+            );
+            let s67 = _mm512_add_epi16(
+                _mm512_load_si512(e_ptr.add(base0 + *view_p.add(cur_k[3] as usize) as usize) as *const __m512i),
+                _mm512_load_si512(e_ptr.add(base1 + *view_op.add(cur_k[3] as usize) as usize) as *const __m512i),
+            );
+            let v = _mm512_add_epi16(bias, _mm512_add_epi16(_mm512_add_epi16(s01, s23), _mm512_add_epi16(s45, s67)));
+            let clipped = _mm512_min_epi16(_mm512_max_epi16(v, zero), qv);
+            let old_g = _mm512_load_si512(g.as_ptr().add(s) as *const __m512i);
+            let diff_g = _mm512_sub_epi16(clipped, old_g);
+            let rp = regions.as_mut_ptr().add(*REGION_LUT.get_unchecked(s) as usize) as *mut __m512i;
+            _mm512_store_si512(rp, _mm512_add_epi16(_mm512_load_si512(rp), diff_g));
+        }
+
+        // 2. Walk the 8 rays outward from `s` (distances 1..=4). Only direction `d` changed
+        // on clean cells, and any blocker stone stops the opponent's view.
+        let si = s as isize;
+        let dirs = crate::board::DIR;
+        for d in 0..4usize {
+            let off = *dirs.get_unchecked(d);
+            // Negative ray: c = s - k*off, slot 2*(k+3)
+            let mut c = si;
+            let mut seen_p = false;
+            let mut seen_op = false;
+            for k in 1..=4isize {
+                c -= off;
+                let cu = c as usize;
+                let center = *cells.get_unchecked(cu);
+                if center == crate::pattern::WALL {
+                    break;
+                }
+                if HAS_REM && ((*rem.get_unchecked(cu >> 6) >> (cu & 63)) & 1 != 0) {
+                    self.gmn4_leaf_dirty_cell_avx512(net, p, cells, keys, cu, regions);
+                    seen_p |= center == p_stone;
+                    seen_op |= center == op_stone;
+                    continue;
+                }
+                if !(seen_p && seen_op) {
+                    crate::stat!(crate::stats::DIRTY, 1);
+                    let ck = *keys.get_unchecked(cu).get_unchecked(d);
+                    let ok = ck ^ (diff << (2 * (k + 3)));
+                    debug_assert_eq!(*self.last_center[p].get_unchecked(cu), center);
+                    debug_assert_eq!(*self.last_keys[p].get_unchecked(cu).get_unchecked(d), ok);
+                    let mut v = _mm512_load_si512(pre.as_ptr().add(cu) as *const __m512i);
+                    if !seen_op {
+                        let base0 = *base0_lut.get_unchecked(center as usize);
+                        let nr = _mm512_load_si512(e_ptr.add(base0 + *view_p.add(ck as usize) as usize) as *const __m512i);
+                        let or = _mm512_load_si512(e_ptr.add(base0 + *view_p.add(ok as usize) as usize) as *const __m512i);
+                        v = _mm512_add_epi16(v, _mm512_sub_epi16(nr, or));
+                    }
+                    if !seen_p {
+                        let base1 = *base1_lut.get_unchecked(center as usize);
+                        let nr = _mm512_load_si512(e_ptr.add(base1 + *view_op.add(ck as usize) as usize) as *const __m512i);
+                        let or = _mm512_load_si512(e_ptr.add(base1 + *view_op.add(ok as usize) as usize) as *const __m512i);
+                        v = _mm512_add_epi16(v, _mm512_sub_epi16(nr, or));
+                    }
+                    let clipped = _mm512_min_epi16(_mm512_max_epi16(v, zero), qv);
+                    let old_g = _mm512_load_si512(g.as_ptr().add(cu) as *const __m512i);
+                    let diff_g = _mm512_sub_epi16(clipped, old_g);
+                    let rp = regions.as_mut_ptr().add(*REGION_LUT.get_unchecked(cu) as usize) as *mut __m512i;
+                    _mm512_store_si512(rp, _mm512_add_epi16(_mm512_load_si512(rp), diff_g));
+                }
+                seen_p |= center == p_stone;
+                seen_op |= center == op_stone;
+                if !HAS_REM && seen_p && seen_op {
+                    break;
+                }
+            }
+            // Positive ray: c = s + k*off, slot 2*(4-k)
+            let mut c = si;
+            let mut seen_p = false;
+            let mut seen_op = false;
+            for k in 1..=4isize {
+                c += off;
+                let cu = c as usize;
+                let center = *cells.get_unchecked(cu);
+                if center == crate::pattern::WALL {
+                    break;
+                }
+                if HAS_REM && ((*rem.get_unchecked(cu >> 6) >> (cu & 63)) & 1 != 0) {
+                    self.gmn4_leaf_dirty_cell_avx512(net, p, cells, keys, cu, regions);
+                    seen_p |= center == p_stone;
+                    seen_op |= center == op_stone;
+                    continue;
+                }
+                if !(seen_p && seen_op) {
+                    crate::stat!(crate::stats::DIRTY, 1);
+                    let ck = *keys.get_unchecked(cu).get_unchecked(d);
+                    let ok = ck ^ (diff << (2 * (4 - k)));
+                    debug_assert_eq!(*self.last_center[p].get_unchecked(cu), center);
+                    debug_assert_eq!(*self.last_keys[p].get_unchecked(cu).get_unchecked(d), ok);
+                    let mut v = _mm512_load_si512(pre.as_ptr().add(cu) as *const __m512i);
+                    if !seen_op {
+                        let base0 = *base0_lut.get_unchecked(center as usize);
+                        let nr = _mm512_load_si512(e_ptr.add(base0 + *view_p.add(ck as usize) as usize) as *const __m512i);
+                        let or = _mm512_load_si512(e_ptr.add(base0 + *view_p.add(ok as usize) as usize) as *const __m512i);
+                        v = _mm512_add_epi16(v, _mm512_sub_epi16(nr, or));
+                    }
+                    if !seen_p {
+                        let base1 = *base1_lut.get_unchecked(center as usize);
+                        let nr = _mm512_load_si512(e_ptr.add(base1 + *view_op.add(ck as usize) as usize) as *const __m512i);
+                        let or = _mm512_load_si512(e_ptr.add(base1 + *view_op.add(ok as usize) as usize) as *const __m512i);
+                        v = _mm512_add_epi16(v, _mm512_sub_epi16(nr, or));
+                    }
+                    let clipped = _mm512_min_epi16(_mm512_max_epi16(v, zero), qv);
+                    let old_g = _mm512_load_si512(g.as_ptr().add(cu) as *const __m512i);
+                    let diff_g = _mm512_sub_epi16(clipped, old_g);
+                    let rp = regions.as_mut_ptr().add(*REGION_LUT.get_unchecked(cu) as usize) as *mut __m512i;
+                    _mm512_store_si512(rp, _mm512_add_epi16(_mm512_load_si512(rp), diff_g));
+                }
+                seen_p |= center == p_stone;
+                seen_op |= center == op_stone;
+                if !HAS_REM && seen_p && seen_op {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Ray-walking single-stone leaf update (AVX2 fallback).
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn gmn4_leaf_stone_avx2(
+        &self,
+        net: &Net,
+        p: usize,
+        cells: &[u8],
+        keys: &[[u16; 4]],
+        s: usize,
+        diff: u16,
+        regions: &mut [Line; 9],
+    ) {
+        use std::arch::x86_64::*;
+        let g = &self.g[p];
+        let pre = &self.pre[p];
+        let view_p = net.view[p].as_ptr();
+        let view_op = net.view[1 - p].as_ptr();
+        let e_ptr = net.e.as_ptr();
+        let zero = _mm256_setzero_si256();
+        let qv = _mm256_set1_epi16(Q as i16);
+        let b0 = _mm256_loadu_si256(net.cell_bias.as_ptr() as *const __m256i);
+        let b1 = _mm256_loadu_si256(net.cell_bias.as_ptr().add(16) as *const __m256i);
+        let p_stone = (p + 1) as u8;
+        let op_stone = (2 - p) as u8;
+        let base0_lut = if p == 0 {
+            [0usize, SIDE * SIDE, 2 * SIDE * SIDE]
+        } else {
+            [0usize, 2 * SIDE * SIDE, SIDE * SIDE]
+        };
+        let base1_lut = if p == 0 {
+            [VIEW_ROWS, VIEW_ROWS + 2 * SIDE * SIDE, VIEW_ROWS + SIDE * SIDE]
+        } else {
+            [VIEW_ROWS, VIEW_ROWS + SIDE * SIDE, VIEW_ROWS + 2 * SIDE * SIDE]
+        };
+
+        {
+            let center = *cells.get_unchecked(s) as usize;
+            let cur_k = *keys.get_unchecked(s);
+            let base0 = *base0_lut.get_unchecked(center);
+            let base1 = *base1_lut.get_unchecked(center);
+            let (mut v0, mut v1) = (b0, b1);
+            for d in 0..4 {
+                let p0 = e_ptr.add(base0 + *view_p.add(cur_k[d] as usize) as usize) as *const __m256i;
+                let p1 = e_ptr.add(base1 + *view_op.add(cur_k[d] as usize) as usize) as *const __m256i;
+                v0 = _mm256_add_epi16(v0, _mm256_add_epi16(_mm256_load_si256(p0), _mm256_load_si256(p1)));
+                v1 = _mm256_add_epi16(v1, _mm256_add_epi16(_mm256_load_si256(p0.add(1)), _mm256_load_si256(p1.add(1))));
+            }
+            let c0 = _mm256_min_epi16(_mm256_max_epi16(v0, zero), qv);
+            let c1 = _mm256_min_epi16(_mm256_max_epi16(v1, zero), qv);
+            let gp = g.as_ptr().add(s) as *const __m256i;
+            let rp = regions.as_mut_ptr().add(*REGION_LUT.get_unchecked(s) as usize) as *mut __m256i;
+            _mm256_store_si256(rp, _mm256_add_epi16(_mm256_load_si256(rp), _mm256_sub_epi16(c0, _mm256_load_si256(gp))));
+            _mm256_store_si256(
+                rp.add(1),
+                _mm256_add_epi16(_mm256_load_si256(rp.add(1)), _mm256_sub_epi16(c1, _mm256_load_si256(gp.add(1)))),
+            );
+        }
+
+        let si = s as isize;
+        let dirs = crate::board::DIR;
+        for d in 0..4usize {
+            let off = *dirs.get_unchecked(d);
+            for &(step, base_sh, dir_sign) in &[(-off, 6isize, 2isize), (off, 8isize, -2isize)] {
+                let mut c = si;
+                let mut seen_p = false;
+                let mut seen_op = false;
+                for k in 1..=4isize {
+                    c += step;
+                    let cu = c as usize;
+                    let center = *cells.get_unchecked(cu);
+                    if center == crate::pattern::WALL {
+                        break;
+                    }
+                    let ck = *keys.get_unchecked(cu).get_unchecked(d);
+                    let ok = ck ^ (diff << (base_sh + dir_sign * k));
+                    let pp = pre.as_ptr().add(cu) as *const __m256i;
+                    let mut v0 = _mm256_load_si256(pp);
+                    let mut v1 = _mm256_load_si256(pp.add(1));
+                    if !seen_op {
+                        let base0 = *base0_lut.get_unchecked(center as usize);
+                        let np = e_ptr.add(base0 + *view_p.add(ck as usize) as usize) as *const __m256i;
+                        let op = e_ptr.add(base0 + *view_p.add(ok as usize) as usize) as *const __m256i;
+                        v0 = _mm256_add_epi16(v0, _mm256_sub_epi16(_mm256_load_si256(np), _mm256_load_si256(op)));
+                        v1 = _mm256_add_epi16(v1, _mm256_sub_epi16(_mm256_load_si256(np.add(1)), _mm256_load_si256(op.add(1))));
+                    }
+                    if !seen_p {
+                        let base1 = *base1_lut.get_unchecked(center as usize);
+                        let np = e_ptr.add(base1 + *view_op.add(ck as usize) as usize) as *const __m256i;
+                        let op = e_ptr.add(base1 + *view_op.add(ok as usize) as usize) as *const __m256i;
+                        v0 = _mm256_add_epi16(v0, _mm256_sub_epi16(_mm256_load_si256(np), _mm256_load_si256(op)));
+                        v1 = _mm256_add_epi16(v1, _mm256_sub_epi16(_mm256_load_si256(np.add(1)), _mm256_load_si256(op.add(1))));
+                    }
+                    let c0 = _mm256_min_epi16(_mm256_max_epi16(v0, zero), qv);
+                    let c1 = _mm256_min_epi16(_mm256_max_epi16(v1, zero), qv);
+                    let gp = g.as_ptr().add(cu) as *const __m256i;
+                    let rp = regions.as_mut_ptr().add(*REGION_LUT.get_unchecked(cu) as usize) as *mut __m256i;
+                    _mm256_store_si256(rp, _mm256_add_epi16(_mm256_load_si256(rp), _mm256_sub_epi16(c0, _mm256_load_si256(gp))));
+                    _mm256_store_si256(
+                        rp.add(1),
+                        _mm256_add_epi16(_mm256_load_si256(rp.add(1)), _mm256_sub_epi16(c1, _mm256_load_si256(gp.add(1)))),
+                    );
+                    seen_p |= center == p_stone;
+                    seen_op |= center == op_stone;
+                    if seen_p && seen_op {
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     #[inline]
