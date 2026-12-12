@@ -344,11 +344,18 @@ impl Board {
     /// Learned-evaluation logit using an explicit network (the state must
     /// have been built for it, see `set_nn_alt`).
     pub fn nn_logit_with(&mut self, m: &crate::nn::Model, p: usize) -> Option<f32> {
+        self.nn_logit_with_leaf(m, p, false)
+    }
+
+    /// Learned-evaluation logit, hinting whether the current position is a
+    /// search leaf (so GMN4 can skip committing the last move's delta).
+    #[inline]
+    pub fn nn_logit_with_leaf(&mut self, m: &crate::nn::Model, p: usize, is_leaf: bool) -> Option<f32> {
         let (own, opp) = (self.captures[p], self.captures[1 - p]);
+        let cur_ply = self.stack.len() as u16;
         match (m, self.nn.as_mut()?) {
             (crate::nn::Model::Mix(net), crate::nn::NnState::Mix(acc)) => {
-                let pools = acc.pool(net, p, &self.cells, &self.keys);
-                Some(net.head(pools, own, opp))
+                Some(acc.logit(net, p, &self.cells, &self.keys, own, opp, cur_ply, is_leaf))
             }
             (crate::nn::Model::Line(net), crate::nn::NnState::Line(acc)) => Some(acc.logit(net, p, own, opp)),
             _ => None,
@@ -425,7 +432,7 @@ impl Board {
     }
 
     /// Change one cell (stone placed or removed) and update everything derived.
-    fn set_cell(&mut self, s: usize, code: u8) {
+    fn set_cell(&mut self, s: usize, code: u8, nn_ply: u16) {
         let old = self.cells[s];
         debug_assert!(old != WALL);
         if old == code {
@@ -450,14 +457,11 @@ impl Board {
             self.stone_set[(code - 1) as usize].set(s);
         }
         let diff = (old ^ code) as u16;
-        let mix = match self.nn.as_mut() {
-            Some(crate::nn::NnState::Line(acc)) => {
-                acc.stone(s, old, code);
-                false
-            }
-            Some(crate::nn::NnState::Mix(_)) => true,
-            None => false,
-        };
+        match self.nn.as_mut() {
+            Some(crate::nn::NnState::Line(acc)) => acc.stone(s, old, code),
+            Some(crate::nn::NnState::Mix(acc)) => acc.stone(s, old, code, nn_ply),
+            None => {}
+        }
         for d in 0..4 {
             let off = DIR[d];
             for k in 1..=4isize {
@@ -467,19 +471,11 @@ impl Board {
                     if content == WALL {
                         continue;
                     }
-                    if mix {
-                        if let Some(crate::nn::NnState::Mix(acc)) = self.nn.as_mut() {
-                            acc.mark(c);
-                        }
-                    }
                     if content == EMPTY && self.refresh_pat(c, d) {
                         self.refresh_cell(c);
                     }
                 }
             }
-        }
-        if let Some(crate::nn::NnState::Mix(acc)) = self.nn.as_mut() {
-            acc.mark(s);
         }
         if code == EMPTY {
             self.stones -= 1;
@@ -676,15 +672,16 @@ impl Board {
         let op = stone(q);
         let mut u = Undo { pos: s, caps: [0; 16], ncap: 0, prev_pending: self.pending, prev_hash: self.hash };
         let z = zobrist();
-        self.set_cell(s as usize, me);
+        let nn_ply = self.stack.len() as u16 + 1;
+        self.set_cell(s as usize, me, nn_ply);
         if self.rules.captures {
             let si = s as isize;
             for &d in &RAYS {
                 let a = (si + d) as usize;
                 let b = (si + 2 * d) as usize;
                 if self.cells[a] == op && self.cells[b] == op && self.cells[(si + 3 * d) as usize] == me {
-                    self.set_cell(a, EMPTY);
-                    self.set_cell(b, EMPTY);
+                    self.set_cell(a, EMPTY, nn_ply);
+                    self.set_cell(b, EMPTY, nn_ply);
                     u.caps[u.ncap as usize] = a as Pos;
                     u.caps[u.ncap as usize + 1] = b as Pos;
                     u.ncap += 2;
@@ -733,11 +730,12 @@ impl Board {
         let u = self.stack.pop().expect("unmake with empty stack");
         let p = 1 - self.side;
         let op = stone(1 - p);
-        for i in 0..u.ncap as usize {
-            self.set_cell(u.caps[i] as usize, op);
+        let nn_ply = self.stack.len() as u16;
+        for i in (0..u.ncap as usize).rev() {
+            self.set_cell(u.caps[i] as usize, op, nn_ply);
         }
         self.captures[p as usize] -= u.ncap / 2;
-        self.set_cell(u.pos as usize, EMPTY);
+        self.set_cell(u.pos as usize, EMPTY, nn_ply);
         self.side = p;
         self.pending = u.prev_pending;
         self.hash = u.prev_hash;
@@ -868,7 +866,7 @@ mod tests {
         for p in all_positions() {
             let c = b.at(p);
             if c != EMPTY {
-                fresh.set_cell(p as usize, c);
+                fresh.set_cell(p as usize, c, 0);
             }
         }
         assert_eq!(fresh.keys[..], b.keys[..]);

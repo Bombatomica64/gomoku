@@ -630,8 +630,13 @@ impl Searcher {
 
     /// Static evaluation from the point of view of the side to move.
     pub fn evaluate(&mut self) -> i32 {
+        self.evaluate_mode(true)
+    }
+
+    #[inline]
+    fn evaluate_mode(&mut self, is_leaf: bool) -> i32 {
         if self.board.nn.is_some() {
-            if let Some(v) = self.evaluate_nn() {
+            if let Some(v) = self.evaluate_nn(is_leaf) {
                 return v;
             }
         }
@@ -640,23 +645,23 @@ impl Searcher {
 
     /// Static evaluation reusing a TT-cached value when `tteval` is on.
     #[inline]
-    fn eval_cached(&mut self, key: u64, tt_eval: i16) -> i32 {
+    fn eval_cached(&mut self, key: u64, tt_eval: i16, is_leaf: bool) -> i32 {
         if self.params.tteval && tt_eval != EVAL_NONE {
             return tt_eval as i32;
         }
-        let v = self.evaluate();
+        let v = self.evaluate_mode(is_leaf);
         if self.params.tteval {
             self.tt.store_eval(key, v.clamp(-32767, 32767) as i16);
         }
         v
     }
     /// Learned evaluation (side to move), when a network is loaded.
-    fn evaluate_nn(&mut self) -> Option<i32> {
+    fn evaluate_nn(&mut self, is_leaf: bool) -> Option<i32> {
         let me = self.board.side as usize;
         #[cfg(feature = "stats")]
         let t0 = Instant::now();
         let model = crate::nn::model_by(self.params.nn_alt)?;
-        let logit = self.board.nn_logit_with(model, me)?;
+        let logit = self.board.nn_logit_with_leaf(model, me, is_leaf)?;
         crate::stat!(crate::stats::EVAL_NN, 1);
         crate::stat!(crate::stats::NN_REFRESH_NS, t0.elapsed().as_nanos());
         Some(((logit * model.scale()) as i32).clamp(-30000, 30000))
@@ -1112,7 +1117,7 @@ impl Searcher {
         let mut not_improving = false;
         if ((do_rfp || do_razor || do_fp || do_nmp) && non_pv_prunable) || self.params.impr {
             if self.quiet_node() {
-                let raw_eval = self.eval_cached(key, tt_eval);
+                let raw_eval = self.eval_cached(key, tt_eval, false);
                 let mut eval = raw_eval;
                 if self.params.tteval {
                     if let Some(e) = tt_hit {
@@ -1552,7 +1557,8 @@ impl Searcher {
             return best;
         }
 
-        let mut stand = self.eval_cached(self.board.hash, tt_eval);
+        let is_leaf = self.params.qfours == 0 || qd >= self.params.qdepth;
+        let mut stand = self.eval_cached(self.board.hash, tt_eval, is_leaf);
         crate::stat!(crate::stats::STAND, 1);
         #[cfg(feature = "stats")]
         {

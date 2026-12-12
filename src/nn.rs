@@ -76,6 +76,66 @@ const REGION_LUT: [u8; crate::board::SIZE] = {
     lut
 };
 
+const BS_WORDS: usize = (crate::board::SIZE + 63) / 64;
+
+/// Bitmask of playable cells within distance 4 along the 4 lines of a cell `s`
+/// (at most 33 cells, spanning at most 5 consecutive u64 words in a 12-word bitset).
+#[derive(Clone, Copy)]
+struct StarMask {
+    w0: usize,
+    bits: [u64; 5],
+}
+
+const STAR_MASKS: [StarMask; crate::board::SIZE] = {
+    let mut out = [StarMask { w0: 0, bits: [0; 5] }; crate::board::SIZE];
+    let mut playable = [false; crate::board::SIZE];
+    let mut y = 0;
+    while y < crate::board::N {
+        let mut x = 0;
+        while x < crate::board::N {
+            playable[(y + crate::board::PAD) * crate::board::W + x + crate::board::PAD] = true;
+            x += 1;
+        }
+        y += 1;
+    }
+    let mut s = 0;
+    while s < crate::board::SIZE {
+        if playable[s] {
+            let mut full = [0u64; BS_WORDS];
+            full[s >> 6] |= 1u64 << (s & 63);
+            let mut d = 0;
+            while d < 4 {
+                let off = crate::board::DIR[d];
+                let mut k = -4isize;
+                while k <= 4 {
+                    if k != 0 {
+                        let c = (s as isize + k * off) as usize;
+                        if playable[c] {
+                            full[c >> 6] |= 1u64 << (c & 63);
+                        }
+                    }
+                    k += 1;
+                }
+                d += 1;
+            }
+            let mut first = 0;
+            while first < BS_WORDS && full[first] == 0 {
+                first += 1;
+            }
+            let w0 = if first > BS_WORDS - 5 { BS_WORDS - 5 } else { first };
+            let mut bits = [0u64; 5];
+            let mut i = 0;
+            while i < 5 {
+                bits[i] = full[w0 + i];
+                i += 1;
+            }
+            out[s] = StarMask { w0, bits };
+        }
+        s += 1;
+    }
+    out
+};
+
 /// Pooled clipped cell vectors of one perspective: over the whole board,
 /// and per region (GMN4 networks; kept at zero otherwise).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -466,6 +526,180 @@ impl Net {
             out[i] = v[i].clamp(i16::MIN as i32, i16::MAX as i32) as i16;
         }
         out
+    }
+
+    /// Logit from compact i16 region pools (GMN4 only: each region has at most
+    /// 49 cells * 256 <= i16::MAX).
+    #[inline]
+    fn head_regions_i16(&self, regions: &[Line; 9], own: u8, opp: u8) -> f32 {
+        #[cfg(target_arch = "x86_64")]
+        if self.k == 16 && self.h == 64 && self.avx512 {
+            // SAFETY: AVX-512F+BW+VL detected in Net::new.
+            return unsafe { self.head_gmn4_k16_h64_avx512_i16(regions, own, opp) };
+        }
+        let mut pools = Pools::default();
+        for r in 0..9 {
+            for i in 0..D {
+                pools.region[r][i] = regions[r].0[i] as i32;
+            }
+        }
+        self.head(&pools, own, opp)
+    }
+
+    /// AVX-512 specialized head for GMN4 K=16, H=64 reading compact i16 region
+    /// pools directly (576 bytes = 9 zmm loads).
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,fma")]
+    unsafe fn head_gmn4_k16_h64_avx512_i16(&self, regions: &[Line; 9], own: u8, opp: u8) -> f32 {
+        use std::arch::x86_64::*;
+        const K: usize = 16;
+        const H: usize = 64;
+        debug_assert_eq!(self.k, K);
+        debug_assert_eq!(self.h, H);
+        debug_assert!(self.rw.len() >= 3 * D * K);
+        debug_assert!(self.rb.len() >= 3 * K);
+        debug_assert!(self.w1t.len() >= (D + 9 * K + CAPS) * H);
+        debug_assert!(self.b1.len() >= H);
+        debug_assert!(self.w2.len() >= H);
+
+        let vnorm = _mm512_set1_ps(1.0 / (POOL_DIV * Q as f32));
+        let vzero = _mm512_setzero_ps();
+        let vone = _mm512_set1_ps(1.0);
+
+        let mut rf = [[0.0f32; D]; 9];
+        let mut g0 = _mm512_setzero_si512();
+        let mut g1 = _mm512_setzero_si512();
+        for r in 0..9 {
+            let rp = regions.get_unchecked(r).0.as_ptr() as *const __m256i;
+            let i0 = _mm512_cvtepi16_epi32(_mm256_load_si256(rp));
+            let i1 = _mm512_cvtepi16_epi32(_mm256_load_si256(rp.add(1)));
+            g0 = _mm512_add_epi32(g0, i0);
+            g1 = _mm512_add_epi32(g1, i1);
+            let fp = rf[r].as_mut_ptr();
+            _mm512_storeu_ps(fp, _mm512_mul_ps(_mm512_cvtepi32_ps(i0), vnorm));
+            _mm512_storeu_ps(fp.add(16), _mm512_mul_ps(_mm512_cvtepi32_ps(i1), vnorm));
+        }
+        let mut global = [0i32; D];
+        _mm512_storeu_si512(global.as_mut_ptr() as *mut __m512i, g0);
+        _mm512_storeu_si512(global.as_mut_ptr().add(16) as *mut __m512i, g1);
+
+        let rw_ptr = self.rw.as_ptr();
+        let rb_ptr = self.rb.as_ptr();
+        let mut reg_out = [[0.0f32; K]; 9];
+
+        // Type 0: 4 corner regions (0, 2, 6, 8) batched together.
+        {
+            let b = _mm512_loadu_ps(rb_ptr);
+            let (mut y0, mut y2, mut y6, mut y8) = (b, b, b, b);
+            let wbase = rw_ptr;
+            for i in 0..D {
+                let w = _mm512_loadu_ps(wbase.add(i * K));
+                y0 = _mm512_fmadd_ps(w, _mm512_set1_ps(*rf[0].get_unchecked(i)), y0);
+                y2 = _mm512_fmadd_ps(w, _mm512_set1_ps(*rf[2].get_unchecked(i)), y2);
+                y6 = _mm512_fmadd_ps(w, _mm512_set1_ps(*rf[6].get_unchecked(i)), y6);
+                y8 = _mm512_fmadd_ps(w, _mm512_set1_ps(*rf[8].get_unchecked(i)), y8);
+            }
+            _mm512_storeu_ps(reg_out[0].as_mut_ptr(), _mm512_min_ps(_mm512_max_ps(y0, vzero), vone));
+            _mm512_storeu_ps(reg_out[2].as_mut_ptr(), _mm512_min_ps(_mm512_max_ps(y2, vzero), vone));
+            _mm512_storeu_ps(reg_out[6].as_mut_ptr(), _mm512_min_ps(_mm512_max_ps(y6, vzero), vone));
+            _mm512_storeu_ps(reg_out[8].as_mut_ptr(), _mm512_min_ps(_mm512_max_ps(y8, vzero), vone));
+        }
+
+        // Type 1: 4 edge regions (1, 3, 5, 7) batched together.
+        {
+            let b = _mm512_loadu_ps(rb_ptr.add(K));
+            let (mut y1, mut y3, mut y5, mut y7) = (b, b, b, b);
+            let wbase = rw_ptr.add(D * K);
+            for i in 0..D {
+                let w = _mm512_loadu_ps(wbase.add(i * K));
+                y1 = _mm512_fmadd_ps(w, _mm512_set1_ps(*rf[1].get_unchecked(i)), y1);
+                y3 = _mm512_fmadd_ps(w, _mm512_set1_ps(*rf[3].get_unchecked(i)), y3);
+                y5 = _mm512_fmadd_ps(w, _mm512_set1_ps(*rf[5].get_unchecked(i)), y5);
+                y7 = _mm512_fmadd_ps(w, _mm512_set1_ps(*rf[7].get_unchecked(i)), y7);
+            }
+            _mm512_storeu_ps(reg_out[1].as_mut_ptr(), _mm512_min_ps(_mm512_max_ps(y1, vzero), vone));
+            _mm512_storeu_ps(reg_out[3].as_mut_ptr(), _mm512_min_ps(_mm512_max_ps(y3, vzero), vone));
+            _mm512_storeu_ps(reg_out[5].as_mut_ptr(), _mm512_min_ps(_mm512_max_ps(y5, vzero), vone));
+            _mm512_storeu_ps(reg_out[7].as_mut_ptr(), _mm512_min_ps(_mm512_max_ps(y7, vzero), vone));
+        }
+
+        // Type 2: centre region (4).
+        {
+            let mut y4 = _mm512_loadu_ps(rb_ptr.add(2 * K));
+            let wbase = rw_ptr.add(2 * D * K);
+            for i in 0..D {
+                let w = _mm512_loadu_ps(wbase.add(i * K));
+                y4 = _mm512_fmadd_ps(w, _mm512_set1_ps(*rf[4].get_unchecked(i)), y4);
+            }
+            _mm512_storeu_ps(reg_out[4].as_mut_ptr(), _mm512_min_ps(_mm512_max_ps(y4, vzero), vone));
+        }
+
+        let b1_ptr = self.b1.as_ptr();
+        let w1t_ptr = self.w1t.as_ptr();
+        let mut a0 = _mm512_loadu_ps(b1_ptr);
+        let mut a1 = _mm512_loadu_ps(b1_ptr.add(16));
+        let mut a2 = _mm512_loadu_ps(b1_ptr.add(32));
+        let mut a3 = _mm512_loadu_ps(b1_ptr.add(48));
+
+        let caps = D + 9 * K;
+        for row in [caps + own.min(4) as usize, caps + 5 + opp.min(4) as usize] {
+            let wp = w1t_ptr.add(row * H);
+            a0 = _mm512_add_ps(_mm512_loadu_ps(wp), a0);
+            a1 = _mm512_add_ps(_mm512_loadu_ps(wp.add(16)), a1);
+            a2 = _mm512_add_ps(_mm512_loadu_ps(wp.add(32)), a2);
+            a3 = _mm512_add_ps(_mm512_loadu_ps(wp.add(48)), a3);
+        }
+
+        for r in 0..9 {
+            let rv = _mm512_loadu_ps(reg_out[r].as_ptr());
+            let mut nz = _mm512_cmp_ps_mask::<_CMP_NEQ_OQ>(rv, vzero);
+            let base_row = D + r * K;
+            while nz != 0 {
+                let j = nz.trailing_zeros() as usize;
+                nz &= nz - 1;
+                let vx = _mm512_set1_ps(*reg_out[r].get_unchecked(j));
+                let wp = w1t_ptr.add((base_row + j) * H);
+                a0 = _mm512_fmadd_ps(_mm512_loadu_ps(wp), vx, a0);
+                a1 = _mm512_fmadd_ps(_mm512_loadu_ps(wp.add(16)), vx, a1);
+                a2 = _mm512_fmadd_ps(_mm512_loadu_ps(wp.add(32)), vx, a2);
+                a3 = _mm512_fmadd_ps(_mm512_loadu_ps(wp.add(48)), vx, a3);
+            }
+        }
+
+        let norm = 1.0 / (POOL_DIV * Q as f32);
+        let mut gnz0 = _mm512_cmpneq_epi32_mask(g0, _mm512_setzero_si512());
+        while gnz0 != 0 {
+            let i = gnz0.trailing_zeros() as usize;
+            gnz0 &= gnz0 - 1;
+            let vx = _mm512_set1_ps(*global.get_unchecked(i) as f32 * norm);
+            let wp = w1t_ptr.add(i * H);
+            a0 = _mm512_fmadd_ps(_mm512_loadu_ps(wp), vx, a0);
+            a1 = _mm512_fmadd_ps(_mm512_loadu_ps(wp.add(16)), vx, a1);
+            a2 = _mm512_fmadd_ps(_mm512_loadu_ps(wp.add(32)), vx, a2);
+            a3 = _mm512_fmadd_ps(_mm512_loadu_ps(wp.add(48)), vx, a3);
+        }
+        let mut gnz1 = _mm512_cmpneq_epi32_mask(g1, _mm512_setzero_si512());
+        while gnz1 != 0 {
+            let i = 16 + gnz1.trailing_zeros() as usize;
+            gnz1 &= gnz1 - 1;
+            let vx = _mm512_set1_ps(*global.get_unchecked(i) as f32 * norm);
+            let wp = w1t_ptr.add(i * H);
+            a0 = _mm512_fmadd_ps(_mm512_loadu_ps(wp), vx, a0);
+            a1 = _mm512_fmadd_ps(_mm512_loadu_ps(wp.add(16)), vx, a1);
+            a2 = _mm512_fmadd_ps(_mm512_loadu_ps(wp.add(32)), vx, a2);
+            a3 = _mm512_fmadd_ps(_mm512_loadu_ps(wp.add(48)), vx, a3);
+        }
+
+        a0 = _mm512_min_ps(_mm512_max_ps(a0, vzero), vone);
+        a1 = _mm512_min_ps(_mm512_max_ps(a1, vzero), vone);
+        a2 = _mm512_min_ps(_mm512_max_ps(a2, vzero), vone);
+        a3 = _mm512_min_ps(_mm512_max_ps(a3, vzero), vone);
+        let w2_ptr = self.w2.as_ptr();
+        let mut sum = _mm512_mul_ps(a0, _mm512_loadu_ps(w2_ptr));
+        sum = _mm512_fmadd_ps(a1, _mm512_loadu_ps(w2_ptr.add(16)), sum);
+        sum = _mm512_fmadd_ps(a2, _mm512_loadu_ps(w2_ptr.add(32)), sum);
+        sum = _mm512_fmadd_ps(a3, _mm512_loadu_ps(w2_ptr.add(48)), sum);
+        self.b2 + _mm512_reduce_add_ps(sum)
     }
 
     /// Logit for the side whose accumulator is `pool`, with `own`/`opp`
@@ -934,46 +1168,555 @@ impl CellSet {
     }
 }
 
-/// Per-board accumulators for both perspectives, updated lazily: a move only
-/// marks the cells whose content or line keys changed, and `pool` recomputes
-/// those cells (for the perspective asked) when an evaluation needs it.
+/// Per-board accumulators for both perspectives, updated lazily:
+/// - `Board::set_cell` only queues `(pos, old, new, ply)` in `pending`, where
+///   an immediate inverse cancels out in O(1).
+/// - Each cell caches its pre-activation sum `pre` and `(center, keys)` so
+///   updates only touch directions whose line view actually changed.
+/// - Pure-leaf evaluations (`logit(..., is_leaf = true)`) commit any ancestor
+///   changes once and apply the last move's star delta into a stack-local
+///   576-byte `region_i16` copy without mutating `g`/`pre`/`region_i16`, so
+///   unmaking a leaf move costs nothing and siblings never recompute undone
+///   cells.
 #[derive(Clone)]
 pub struct Acc {
     /// Clipped vector of each cell, per perspective.
     g: [Vec<Line>; 2],
-    /// Sums of the clipped cell vectors, per perspective.
+    /// Pre-activation sum of each cell, per perspective (used when `net.narrow`).
+    pre: [Vec<Line>; 2],
+    /// Content and line keys each cell was last computed from (`255` = never).
+    last_center: [Vec<u8>; 2],
+    last_keys: [Vec<[u16; 4]>; 2],
+    /// Compact i16 region sums (GMN4: max 49 * 256 = 12544 <= i16::MAX).
+    region_i16: [[Line; 9]; 2],
+    /// Sums of the clipped cell vectors, per perspective (GMN2 global & `pool()`).
     pool: [Pools; 2],
-    /// Cells to recompute, per perspective.
-    dirty: [CellSet; 2],
-    /// Content and line keys each cell vector was last computed from (profiling).
-    #[cfg(feature = "stats")]
-    last: [Vec<(u8, [u16; 4])>; 2],
+    /// Inline bitset of dirty cells, per perspective.
+    dirty: [[u64; BS_WORDS]; 2],
+    /// Queued stone changes `(pos, old, new, ply)`, per perspective.
+    pending: [Vec<(u16, u8, u8, u16)>; 2],
 }
 
 impl Acc {
     pub fn new(size: usize) -> Acc {
         Acc {
             g: [vec![Line([0; D]); size], vec![Line([0; D]); size]],
+            pre: [vec![Line([0; D]); size], vec![Line([0; D]); size]],
+            last_center: [vec![255u8; size], vec![255u8; size]],
+            last_keys: [vec![[0u16; 4]; size], vec![[0u16; 4]; size]],
+            region_i16: [[Line([0; D]); 9]; 2],
             pool: [Pools::default(); 2],
-            dirty: [CellSet::new(size), CellSet::new(size)],
-            #[cfg(feature = "stats")]
-            last: [vec![(255, [0; 4]); size], vec![(255, [0; 4]); size]],
+            dirty: [[0u64; BS_WORDS]; 2],
+            pending: [Vec::with_capacity(64), Vec::with_capacity(64)],
         }
     }
 
     /// Cell `c` changed (content or a line key).
     #[inline(always)]
     pub fn mark(&mut self, c: usize) {
-        self.dirty[0].insert(c);
-        self.dirty[1].insert(c);
+        let (w, b) = (c >> 6, 1u64 << (c & 63));
+        self.dirty[0][w] |= b;
+        self.dirty[1][w] |= b;
+    }
+
+    /// Record a stone change `old -> new` at padded cell `s` at move ply `ply`.
+    /// An immediate inverse cancels out in O(1), avoiding all dirty-bit work.
+    #[inline(always)]
+    pub fn stone(&mut self, s: usize, old: u8, new: u8, ply: u16) {
+        let s = s as u16;
+        for p in 0..2 {
+            let q = &mut self.pending[p];
+            if let Some(&(ps, po, pn, _)) = q.last() {
+                if ps == s && pn == old && po == new {
+                    q.pop();
+                    continue;
+                }
+            }
+            q.push((s, old, new, ply));
+            if q.len() >= 64 {
+                self.flush_pending(p);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn or_star(dst: &mut [u64; BS_WORDS], s: usize) {
+        let sm = unsafe { STAR_MASKS.get_unchecked(s) };
+        let w0 = sm.w0;
+        for i in 0..5 {
+            unsafe {
+                *dst.get_unchecked_mut(w0 + i) |= sm.bits[i];
+            }
+        }
+    }
+
+    #[inline]
+    fn flush_pending(&mut self, p: usize) {
+        for &(s, _, _, _) in &self.pending[p] {
+            Self::or_star(&mut self.dirty[p], s as usize);
+        }
+        self.pending[p].clear();
+    }
+
+    /// Compute logit for perspective `p`. When `is_leaf` is true and the net is
+    /// narrow GMN4, commits ancestor changes once and evaluates the current ply's
+    /// move(s) into a stack-local region copy without mutating `g`/`pre`/`region_i16`.
+    #[inline]
+    pub fn logit(
+        &mut self,
+        net: &Net,
+        p: usize,
+        cells: &[u8],
+        keys: &[[u16; 4]],
+        own: u8,
+        opp: u8,
+        cur_ply: u16,
+        is_leaf: bool,
+    ) -> f32 {
+        if net.k > 0 && net.narrow {
+            if is_leaf {
+                let q = &self.pending[p];
+                let mut split = q.len();
+                while split > 0 && q[split - 1].3 == cur_ply {
+                    split -= 1;
+                }
+                if split < q.len() {
+                    let mut m_last = [0u64; BS_WORDS];
+                    for &(s, _, _, _) in &q[split..] {
+                        Self::or_star(&mut m_last, s as usize);
+                    }
+                    let mut has_anc = false;
+                    let mut m_anc = self.dirty[p];
+                    for &(s, _, _, _) in &q[..split] {
+                        Self::or_star(&mut m_anc, s as usize);
+                    }
+                    let mut commit_mask = [0u64; BS_WORDS];
+                    let mut remain_dirty = [0u64; BS_WORDS];
+                    for w in 0..BS_WORDS {
+                        commit_mask[w] = m_anc[w] & !m_last[w];
+                        remain_dirty[w] = m_anc[w] & m_last[w];
+                        has_anc |= commit_mask[w] != 0;
+                    }
+                    if split > 0 {
+                        self.pending[p].drain(..split);
+                    }
+                    self.dirty[p] = remain_dirty;
+                    if has_anc {
+                        self.commit_gmn4_mask(net, p, cells, keys, &commit_mask);
+                    }
+                    let mut tmp_regions = self.region_i16[p];
+                    self.apply_gmn4_leaf_mask(net, p, cells, keys, &m_last, &mut tmp_regions);
+                    return net.head_regions_i16(&tmp_regions, own, opp);
+                }
+            }
+            self.flush_pending(p);
+            let mask = self.dirty[p];
+            self.dirty[p] = [0u64; BS_WORDS];
+            if mask.iter().any(|&w| w != 0) {
+                self.commit_gmn4_mask(net, p, cells, keys, &mask);
+            }
+            return net.head_regions_i16(&self.region_i16[p], own, opp);
+        }
+        let pools = self.pool(net, p, cells, keys);
+        net.head(pools, own, opp)
+    }
+
+    #[inline]
+    fn commit_gmn4_mask(&mut self, net: &Net, p: usize, cells: &[u8], keys: &[[u16; 4]], mask: &[u64; BS_WORDS]) {
+        #[cfg(target_arch = "x86_64")]
+        if net.avx512 {
+            // SAFETY: AVX-512F+BW+VL detected in Net::new.
+            unsafe { self.gmn4_mask_avx512::<true>(net, p, cells, keys, mask, None) };
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if net.avx2 {
+            // SAFETY: AVX2 detected in Net::new.
+            unsafe { self.gmn4_mask_avx2::<true>(net, p, cells, keys, mask, None) };
+            return;
+        }
+        self.gmn4_mask_scalar::<true>(net, p, cells, keys, mask, None);
+    }
+
+    #[inline]
+    fn apply_gmn4_leaf_mask(
+        &mut self,
+        net: &Net,
+        p: usize,
+        cells: &[u8],
+        keys: &[[u16; 4]],
+        mask: &[u64; BS_WORDS],
+        out_regions: &mut [Line; 9],
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        if net.avx512 {
+            // SAFETY: AVX-512F+BW+VL detected in Net::new.
+            unsafe { self.gmn4_mask_avx512::<false>(net, p, cells, keys, mask, Some(out_regions)) };
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if net.avx2 {
+            // SAFETY: AVX2 detected in Net::new.
+            unsafe { self.gmn4_mask_avx2::<false>(net, p, cells, keys, mask, Some(out_regions)) };
+            return;
+        }
+        self.gmn4_mask_scalar::<false>(net, p, cells, keys, mask, Some(out_regions));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+    unsafe fn gmn4_mask_avx512<const COMMIT: bool>(
+        &mut self,
+        net: &Net,
+        p: usize,
+        cells: &[u8],
+        keys: &[[u16; 4]],
+        mask: &[u64; BS_WORDS],
+        out_regions: Option<&mut [Line; 9]>,
+    ) {
+        use std::arch::x86_64::*;
+        let regions = match out_regions {
+            Some(r) => r,
+            None => &mut self.region_i16[p],
+        };
+        let g = &mut self.g[p];
+        let pre = &mut self.pre[p];
+        let last_center = &mut self.last_center[p];
+        let last_keys = &mut self.last_keys[p];
+        let view_p = net.view[p].as_ptr();
+        let view_op = net.view[1 - p].as_ptr();
+        let e_ptr = net.e.as_ptr();
+        let zero = _mm512_setzero_si512();
+        let qv = _mm512_set1_epi16(Q as i16);
+        let bias = _mm512_loadu_si512(net.cell_bias.as_ptr() as *const __m512i);
+        let p_stone = (p + 1) as u8;
+        let op_stone = (2 - p) as u8;
+
+        for w in 0..BS_WORDS {
+            let mut bits = *mask.get_unchecked(w);
+            while bits != 0 {
+                let b = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let c = (w << 6) | b;
+                crate::stat!(crate::stats::DIRTY, 1);
+
+                let center = *cells.get_unchecked(c);
+                let cur_k = *keys.get_unchecked(c);
+                let old_center = *last_center.get_unchecked(c);
+                let old_k = *last_keys.get_unchecked(c);
+
+                if center == old_center {
+                    if cur_k == old_k {
+                        crate::stat!(crate::stats::DIRTY_SAME, 1);
+                        continue;
+                    }
+                    let rel0 = if center == 0 { 0 } else if center == p_stone { 1 } else { 2 };
+                    let rel1 = if center == 0 { 0 } else if center == op_stone { 1 } else { 2 };
+                    let base0 = rel0 * SIDE * SIDE;
+                    let base1 = VIEW_ROWS + rel1 * SIDE * SIDE;
+                    let mut delta = zero;
+                    let mut changed = false;
+                    for d in 0..4 {
+                        let ck = cur_k[d];
+                        let ok = old_k[d];
+                        if ck != ok {
+                            let nv0 = *view_p.add(ck as usize) as usize;
+                            let ov0 = *view_p.add(ok as usize) as usize;
+                            if nv0 != ov0 {
+                                let nr = _mm512_load_si512(e_ptr.add(base0 + nv0) as *const __m512i);
+                                let or = _mm512_load_si512(e_ptr.add(base0 + ov0) as *const __m512i);
+                                delta = _mm512_add_epi16(delta, _mm512_sub_epi16(nr, or));
+                                changed = true;
+                            }
+                            let nv1 = *view_op.add(ck as usize) as usize;
+                            let ov1 = *view_op.add(ok as usize) as usize;
+                            if nv1 != ov1 {
+                                let nr = _mm512_load_si512(e_ptr.add(base1 + nv1) as *const __m512i);
+                                let or = _mm512_load_si512(e_ptr.add(base1 + ov1) as *const __m512i);
+                                delta = _mm512_add_epi16(delta, _mm512_sub_epi16(nr, or));
+                                changed = true;
+                            }
+                        }
+                    }
+                    if !changed {
+                        if COMMIT {
+                            *last_keys.get_unchecked_mut(c) = cur_k;
+                        }
+                        continue;
+                    }
+                    let pre_ptr = pre.as_mut_ptr().add(c) as *mut __m512i;
+                    let g_ptr = g.as_mut_ptr().add(c) as *mut __m512i;
+                    let v = _mm512_add_epi16(_mm512_load_si512(pre_ptr), delta);
+                    let clipped = _mm512_min_epi16(_mm512_max_epi16(v, zero), qv);
+                    let old_g = _mm512_load_si512(g_ptr);
+                    let diff = _mm512_sub_epi16(clipped, old_g);
+                    let rp = regions.as_mut_ptr().add(*REGION_LUT.get_unchecked(c) as usize) as *mut __m512i;
+                    _mm512_store_si512(rp, _mm512_add_epi16(_mm512_load_si512(rp), diff));
+                    if COMMIT {
+                        _mm512_store_si512(pre_ptr, v);
+                        _mm512_store_si512(g_ptr, clipped);
+                        *last_keys.get_unchecked_mut(c) = cur_k;
+                    }
+                } else {
+                    let rel0 = if center == 0 { 0 } else if center == p_stone { 1 } else { 2 };
+                    let rel1 = if center == 0 { 0 } else if center == op_stone { 1 } else { 2 };
+                    let base0 = rel0 * SIDE * SIDE;
+                    let base1 = VIEW_ROWS + rel1 * SIDE * SIDE;
+                    let r0 = base0 + *view_p.add(cur_k[0] as usize) as usize;
+                    let r1 = base1 + *view_op.add(cur_k[0] as usize) as usize;
+                    let r2 = base0 + *view_p.add(cur_k[1] as usize) as usize;
+                    let r3 = base1 + *view_op.add(cur_k[1] as usize) as usize;
+                    let r4 = base0 + *view_p.add(cur_k[2] as usize) as usize;
+                    let r5 = base1 + *view_op.add(cur_k[2] as usize) as usize;
+                    let r6 = base0 + *view_p.add(cur_k[3] as usize) as usize;
+                    let r7 = base1 + *view_op.add(cur_k[3] as usize) as usize;
+                    let s01 = _mm512_add_epi16(
+                        _mm512_load_si512(e_ptr.add(r0) as *const __m512i),
+                        _mm512_load_si512(e_ptr.add(r1) as *const __m512i),
+                    );
+                    let s23 = _mm512_add_epi16(
+                        _mm512_load_si512(e_ptr.add(r2) as *const __m512i),
+                        _mm512_load_si512(e_ptr.add(r3) as *const __m512i),
+                    );
+                    let s45 = _mm512_add_epi16(
+                        _mm512_load_si512(e_ptr.add(r4) as *const __m512i),
+                        _mm512_load_si512(e_ptr.add(r5) as *const __m512i),
+                    );
+                    let s67 = _mm512_add_epi16(
+                        _mm512_load_si512(e_ptr.add(r6) as *const __m512i),
+                        _mm512_load_si512(e_ptr.add(r7) as *const __m512i),
+                    );
+                    let v = _mm512_add_epi16(
+                        bias,
+                        _mm512_add_epi16(_mm512_add_epi16(s01, s23), _mm512_add_epi16(s45, s67)),
+                    );
+                    let clipped = _mm512_min_epi16(_mm512_max_epi16(v, zero), qv);
+                    let pre_ptr = pre.as_mut_ptr().add(c) as *mut __m512i;
+                    let g_ptr = g.as_mut_ptr().add(c) as *mut __m512i;
+                    let old_g = _mm512_load_si512(g_ptr);
+                    let diff = _mm512_sub_epi16(clipped, old_g);
+                    let rp = regions.as_mut_ptr().add(*REGION_LUT.get_unchecked(c) as usize) as *mut __m512i;
+                    _mm512_store_si512(rp, _mm512_add_epi16(_mm512_load_si512(rp), diff));
+                    if COMMIT {
+                        _mm512_store_si512(pre_ptr, v);
+                        _mm512_store_si512(g_ptr, clipped);
+                        *last_center.get_unchecked_mut(c) = center;
+                        *last_keys.get_unchecked_mut(c) = cur_k;
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn gmn4_mask_avx2<const COMMIT: bool>(
+        &mut self,
+        net: &Net,
+        p: usize,
+        cells: &[u8],
+        keys: &[[u16; 4]],
+        mask: &[u64; BS_WORDS],
+        out_regions: Option<&mut [Line; 9]>,
+    ) {
+        use std::arch::x86_64::*;
+        let regions = match out_regions {
+            Some(r) => r,
+            None => &mut self.region_i16[p],
+        };
+        let g = &mut self.g[p];
+        let pre = &mut self.pre[p];
+        let last_center = &mut self.last_center[p];
+        let last_keys = &mut self.last_keys[p];
+        let view_p = net.view[p].as_ptr();
+        let view_op = net.view[1 - p].as_ptr();
+        let e_ptr = net.e.as_ptr();
+        let zero = _mm256_setzero_si256();
+        let qv = _mm256_set1_epi16(Q as i16);
+        let b0 = _mm256_loadu_si256(net.cell_bias.as_ptr() as *const __m256i);
+        let b1 = _mm256_loadu_si256(net.cell_bias.as_ptr().add(16) as *const __m256i);
+        let p_stone = (p + 1) as u8;
+        let op_stone = (2 - p) as u8;
+
+        for w in 0..BS_WORDS {
+            let mut bits = *mask.get_unchecked(w);
+            while bits != 0 {
+                let b = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let c = (w << 6) | b;
+                crate::stat!(crate::stats::DIRTY, 1);
+
+                let center = *cells.get_unchecked(c);
+                let cur_k = *keys.get_unchecked(c);
+                let old_center = *last_center.get_unchecked(c);
+                let old_k = *last_keys.get_unchecked(c);
+
+                if center == old_center {
+                    if cur_k == old_k {
+                        crate::stat!(crate::stats::DIRTY_SAME, 1);
+                        continue;
+                    }
+                    let rel0 = if center == 0 { 0 } else if center == p_stone { 1 } else { 2 };
+                    let rel1 = if center == 0 { 0 } else if center == op_stone { 1 } else { 2 };
+                    let base0 = rel0 * SIDE * SIDE;
+                    let base1 = VIEW_ROWS + rel1 * SIDE * SIDE;
+                    let (mut d0, mut d1) = (zero, zero);
+                    let mut changed = false;
+                    for d in 0..4 {
+                        let ck = cur_k[d];
+                        let ok = old_k[d];
+                        if ck != ok {
+                            let nv0 = *view_p.add(ck as usize) as usize;
+                            let ov0 = *view_p.add(ok as usize) as usize;
+                            if nv0 != ov0 {
+                                let np = e_ptr.add(base0 + nv0) as *const __m256i;
+                                let op = e_ptr.add(base0 + ov0) as *const __m256i;
+                                d0 = _mm256_add_epi16(d0, _mm256_sub_epi16(_mm256_load_si256(np), _mm256_load_si256(op)));
+                                d1 = _mm256_add_epi16(d1, _mm256_sub_epi16(_mm256_load_si256(np.add(1)), _mm256_load_si256(op.add(1))));
+                                changed = true;
+                            }
+                            let nv1 = *view_op.add(ck as usize) as usize;
+                            let ov1 = *view_op.add(ok as usize) as usize;
+                            if nv1 != ov1 {
+                                let np = e_ptr.add(base1 + nv1) as *const __m256i;
+                                let op = e_ptr.add(base1 + ov1) as *const __m256i;
+                                d0 = _mm256_add_epi16(d0, _mm256_sub_epi16(_mm256_load_si256(np), _mm256_load_si256(op)));
+                                d1 = _mm256_add_epi16(d1, _mm256_sub_epi16(_mm256_load_si256(np.add(1)), _mm256_load_si256(op.add(1))));
+                                changed = true;
+                            }
+                        }
+                    }
+                    if !changed {
+                        if COMMIT {
+                            *last_keys.get_unchecked_mut(c) = cur_k;
+                        }
+                        continue;
+                    }
+                    let pre_ptr = pre.as_mut_ptr().add(c) as *mut __m256i;
+                    let g_ptr = g.as_mut_ptr().add(c) as *mut __m256i;
+                    let v0 = _mm256_add_epi16(_mm256_load_si256(pre_ptr), d0);
+                    let v1 = _mm256_add_epi16(_mm256_load_si256(pre_ptr.add(1)), d1);
+                    let c0 = _mm256_min_epi16(_mm256_max_epi16(v0, zero), qv);
+                    let c1 = _mm256_min_epi16(_mm256_max_epi16(v1, zero), qv);
+                    let df0 = _mm256_sub_epi16(c0, _mm256_load_si256(g_ptr));
+                    let df1 = _mm256_sub_epi16(c1, _mm256_load_si256(g_ptr.add(1)));
+                    let rp = regions.as_mut_ptr().add(*REGION_LUT.get_unchecked(c) as usize) as *mut __m256i;
+                    _mm256_store_si256(rp, _mm256_add_epi16(_mm256_load_si256(rp), df0));
+                    _mm256_store_si256(rp.add(1), _mm256_add_epi16(_mm256_load_si256(rp.add(1)), df1));
+                    if COMMIT {
+                        _mm256_store_si256(pre_ptr, v0);
+                        _mm256_store_si256(pre_ptr.add(1), v1);
+                        _mm256_store_si256(g_ptr, c0);
+                        _mm256_store_si256(g_ptr.add(1), c1);
+                        *last_keys.get_unchecked_mut(c) = cur_k;
+                    }
+                } else {
+                    let rel0 = if center == 0 { 0 } else if center == p_stone { 1 } else { 2 };
+                    let rel1 = if center == 0 { 0 } else if center == op_stone { 1 } else { 2 };
+                    let base0 = rel0 * SIDE * SIDE;
+                    let base1 = VIEW_ROWS + rel1 * SIDE * SIDE;
+                    let mut v0 = b0;
+                    let mut v1 = b1;
+                    for d in 0..4 {
+                        let k = cur_k[d] as usize;
+                        let p0 = e_ptr.add(base0 + *view_p.add(k) as usize) as *const __m256i;
+                        let p1 = e_ptr.add(base1 + *view_op.add(k) as usize) as *const __m256i;
+                        v0 = _mm256_add_epi16(v0, _mm256_add_epi16(_mm256_load_si256(p0), _mm256_load_si256(p1)));
+                        v1 = _mm256_add_epi16(
+                            v1,
+                            _mm256_add_epi16(_mm256_load_si256(p0.add(1)), _mm256_load_si256(p1.add(1))),
+                        );
+                    }
+                    let c0 = _mm256_min_epi16(_mm256_max_epi16(v0, zero), qv);
+                    let c1 = _mm256_min_epi16(_mm256_max_epi16(v1, zero), qv);
+                    let pre_ptr = pre.as_mut_ptr().add(c) as *mut __m256i;
+                    let g_ptr = g.as_mut_ptr().add(c) as *mut __m256i;
+                    let df0 = _mm256_sub_epi16(c0, _mm256_load_si256(g_ptr));
+                    let df1 = _mm256_sub_epi16(c1, _mm256_load_si256(g_ptr.add(1)));
+                    let rp = regions.as_mut_ptr().add(*REGION_LUT.get_unchecked(c) as usize) as *mut __m256i;
+                    _mm256_store_si256(rp, _mm256_add_epi16(_mm256_load_si256(rp), df0));
+                    _mm256_store_si256(rp.add(1), _mm256_add_epi16(_mm256_load_si256(rp.add(1)), df1));
+                    if COMMIT {
+                        _mm256_store_si256(pre_ptr, v0);
+                        _mm256_store_si256(pre_ptr.add(1), v1);
+                        _mm256_store_si256(g_ptr, c0);
+                        _mm256_store_si256(g_ptr.add(1), c1);
+                        *last_center.get_unchecked_mut(c) = center;
+                        *last_keys.get_unchecked_mut(c) = cur_k;
+                    }
+                }
+            }
+        }
+    }
+
+    fn gmn4_mask_scalar<const COMMIT: bool>(
+        &mut self,
+        net: &Net,
+        p: usize,
+        cells: &[u8],
+        keys: &[[u16; 4]],
+        mask: &[u64; BS_WORDS],
+        out_regions: Option<&mut [Line; 9]>,
+    ) {
+        let regions = match out_regions {
+            Some(r) => r,
+            None => &mut self.region_i16[p],
+        };
+        let g = &mut self.g[p];
+        let pre = &mut self.pre[p];
+        let last_center = &mut self.last_center[p];
+        let last_keys = &mut self.last_keys[p];
+        for w in 0..BS_WORDS {
+            let mut bits = mask[w];
+            while bits != 0 {
+                let b = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let c = (w << 6) | b;
+                let center = cells[c];
+                let cur_k = keys[c];
+                if center == last_center[c] && cur_k == last_keys[c] {
+                    continue;
+                }
+                let v = net.cell_vector(p, center, &cur_k);
+                let mut clipped = [0i16; D];
+                for i in 0..D {
+                    clipped[i] = crelu(v[i]);
+                }
+                let old = &g[c].0;
+                let reg = &mut regions[REGION_LUT[c] as usize].0;
+                for i in 0..D {
+                    reg[i] = reg[i].wrapping_add(clipped[i].wrapping_sub(old[i]));
+                }
+                if COMMIT {
+                    pre[c] = Line(v);
+                    g[c] = Line(clipped);
+                    last_center[c] = center;
+                    last_keys[c] = cur_k;
+                }
+            }
+        }
     }
 
     /// Pooled vector of perspective `p`, bringing the dirty cells up to date
     /// from the board's `cells` and `keys`.
     pub fn pool(&mut self, net: &Net, p: usize, cells: &[u8], keys: &[[u16; 4]]) -> &Pools {
+        self.flush_pending(p);
+        if net.k > 0 && net.narrow {
+            let mask = self.dirty[p];
+            self.dirty[p] = [0u64; BS_WORDS];
+            if mask.iter().any(|&w| w != 0) {
+                self.commit_gmn4_mask(net, p, cells, keys, &mask);
+            }
+            for r in 0..9 {
+                for i in 0..D {
+                    self.pool[p].region[r][i] = self.region_i16[p][r].0[i] as i32;
+                }
+            }
+            return &self.pool[p];
+        }
         #[cfg(target_arch = "x86_64")]
-        if is_x86_feature_detected!("avx2") {
-            // SAFETY: the CPU supports AVX2.
+        if net.avx2 {
+            // SAFETY: AVX2 detected in Net::new.
             unsafe { self.refresh_avx2(net, p, cells, keys) };
             return &self.pool[p];
         }
@@ -989,49 +1732,44 @@ impl Acc {
 
     #[inline(always)]
     fn refresh(&mut self, net: &Net, p: usize, cells: &[u8], keys: &[[u16; 4]]) {
+        self.flush_pending(p);
+        let mask = self.dirty[p];
+        self.dirty[p] = [0u64; BS_WORDS];
         let pools = &mut self.pool[p];
         let regions = net.k > 0;
         let g = &mut self.g[p];
-        if regions {
-            while let Some(c) = self.dirty[p].pop() {
+        for w in 0..BS_WORDS {
+            let mut bits = mask[w];
+            while bits != 0 {
+                let b = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let c = (w << 6) | b;
                 crate::stat!(crate::stats::DIRTY, 1);
-                #[cfg(feature = "stats")]
-                {
-                    let now = (cells[c], keys[c]);
-                    if self.last[p][c] == now {
-                        crate::stat!(crate::stats::DIRTY_SAME, 1);
-                    }
-                    self.last[p][c] = now;
+                if cells[c] == self.last_center[p][c] && keys[c] == self.last_keys[p][c] {
+                    crate::stat!(crate::stats::DIRTY_SAME, 1);
+                    continue;
                 }
                 let mut v = net.cell_vector(p, cells[c], &keys[c]);
+                self.pre[p][c] = Line(v);
+                self.last_center[p][c] = cells[c];
+                self.last_keys[p][c] = keys[c];
                 for x in v.iter_mut() {
                     *x = crelu(*x);
                 }
                 let old = &g[c].0;
-                let reg = &mut pools.region[REGION_LUT[c] as usize];
-                for i in 0..D {
-                    reg[i] += (v[i] - old[i]) as i32;
-                }
-                g[c] = Line(v);
-            }
-        } else {
-            while let Some(c) = self.dirty[p].pop() {
-                crate::stat!(crate::stats::DIRTY, 1);
-                #[cfg(feature = "stats")]
-                {
-                    let now = (cells[c], keys[c]);
-                    if self.last[p][c] == now {
-                        crate::stat!(crate::stats::DIRTY_SAME, 1);
+                if regions {
+                    let reg = &mut pools.region[REGION_LUT[c] as usize];
+                    for i in 0..D {
+                        reg[i] += (v[i] - old[i]) as i32;
                     }
-                    self.last[p][c] = now;
-                }
-                let mut v = net.cell_vector(p, cells[c], &keys[c]);
-                for x in v.iter_mut() {
-                    *x = crelu(*x);
-                }
-                let old = &g[c].0;
-                for i in 0..D {
-                    pools.global[i] += (v[i] - old[i]) as i32;
+                    let reg16 = &mut self.region_i16[p][REGION_LUT[c] as usize].0;
+                    for i in 0..D {
+                        reg16[i] = reg16[i].wrapping_add(v[i].wrapping_sub(old[i]));
+                    }
+                } else {
+                    for i in 0..D {
+                        pools.global[i] += (v[i] - old[i]) as i32;
+                    }
                 }
                 g[c] = Line(v);
             }
@@ -1341,6 +2079,90 @@ mod tests {
         }
         assert!(checked > 100);
         assert!(b.captures.iter().any(|&c| c > 0) || checked > 0);
+    }
+
+    /// `STAR_MASKS` covers every playable cell within distance 4 along the 4
+    /// lines (and no others), and `Acc::logit` with `is_leaf = true` matches a
+    /// fresh computation over random moves, captures, sibling leaves and undos.
+    #[test]
+    fn star_masks_and_leaf_logit_match_fresh() {
+        let mut playable = [false; SIZE];
+        for p in all_positions() {
+            playable[p as usize] = true;
+        }
+        for s in all_positions() {
+            let s = s as usize;
+            let mut want = [0u64; BS_WORDS];
+            want[s >> 6] |= 1u64 << (s & 63);
+            for d in 0..4 {
+                for k in -4isize..=4 {
+                    if k != 0 {
+                        let c = (s as isize + k * DIR[d]) as usize;
+                        if playable[c] {
+                            want[c >> 6] |= 1u64 << (c & 63);
+                        }
+                    }
+                }
+            }
+            let mut got = [0u64; BS_WORDS];
+            Acc::or_star(&mut got, s);
+            assert_eq!(got, want, "STAR_MASKS mismatch for cell {s}");
+        }
+
+        let net = Model::Mix(Net::parse(EMBEDDED).unwrap());
+        let mut b = Board::new(Rules::SUBJECT);
+        b.nn = Some(net.new_state(&b.cells));
+        let mut r = 0xCAFE_BABE_1234_5679u64;
+        let mut next = || {
+            r ^= r << 13;
+            r ^= r >> 7;
+            r ^= r << 17;
+            r
+        };
+        let mut checked = 0;
+        for step in 0..1500 {
+            if b.ply() > 0 && (next() % 4 == 0 || b.ply() > 80) {
+                b.unmake();
+            } else {
+                let p = pos(4 + (next() >> 8) as usize % 11, 4 + (next() >> 20) as usize % 11);
+                if b.at(p) != EMPTY || !b.is_legal(p, b.side) {
+                    continue;
+                }
+                if b.make(p) != Status::Ongoing {
+                    b.unmake();
+                    continue;
+                }
+                // Simulate leaf sibling probes (make -> leaf eval -> unmake).
+                if step % 3 == 0 {
+                    for _ in 0..4 {
+                        let m = pos(4 + (next() >> 8) as usize % 11, 4 + (next() >> 20) as usize % 11);
+                        if b.at(m) != EMPTY || !b.is_legal(m, b.side) {
+                            continue;
+                        }
+                        if b.make(m) == Status::Ongoing {
+                            let side = b.side as usize;
+                            let got = b.nn_logit_with_leaf(&net, side, true).unwrap();
+                            let mut fresh = b.clone();
+                            fresh.nn = Some(net.new_state(&fresh.cells));
+                            let exp = fresh.nn_logit_with_leaf(&net, side, false).unwrap();
+                            assert_eq!(got.to_bits(), exp.to_bits(), "leaf mismatch at step {step}");
+                            checked += 1;
+                        }
+                        b.unmake();
+                    }
+                }
+            }
+            if step % 9 == 0 {
+                let side = b.side as usize;
+                let got = b.nn_logit_with_leaf(&net, side, false).unwrap();
+                let mut fresh = b.clone();
+                fresh.nn = Some(net.new_state(&fresh.cells));
+                let exp = fresh.nn_logit_with_leaf(&net, side, false).unwrap();
+                assert_eq!(got.to_bits(), exp.to_bits(), "interior mismatch at step {step}");
+                checked += 1;
+            }
+        }
+        assert!(checked > 200);
     }
 }
 
