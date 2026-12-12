@@ -561,6 +561,11 @@ pub struct Searcher {
     pol_drop: Vec<[i32; SIZE]>,
     history: Vec<[i32; SIZE]>,
     move_bufs: Vec<Vec<(Pos, i32)>>,
+    pol_buf: Vec<i32>,
+    pol_bonus_lut: [i32; SIZE],
+    my_cap_cnt: [u8; SIZE],
+    op_cap_cnt: [u8; SIZE],
+    my_thr_cnt: [u8; SIZE],
     mark: Vec<u32>,
     mark_gen: u32,
     nodes: u64,
@@ -598,6 +603,7 @@ impl Searcher {
         let mut board = board;
         board.set_weights(params.cell);
         board.set_nn_alt(params.nn, params.nn_alt);
+        let pol_drop = if params.polr > 0 { vec![[0; SIZE]; MAX_PLY + 1] } else { Vec::new() };
         Searcher {
             board,
             params,
@@ -605,9 +611,14 @@ impl Searcher {
             killers: [[NO_POS; 2]; MAX_PLY],
             static_evals: [EVAL_NONE_I32; MAX_PLY],
             null_move: [false; MAX_PLY],
-            pol_drop: vec![[0; SIZE]; MAX_PLY + 1],
+            pol_drop,
             history: vec![[0; SIZE]; 2],
             move_bufs: (0..MAX_PLY + 1).map(|_| Vec::with_capacity(128)).collect(),
+            pol_buf: Vec::with_capacity(256),
+            pol_bonus_lut: [0; SIZE],
+            my_cap_cnt: [0; SIZE],
+            op_cap_cnt: [0; SIZE],
+            my_thr_cnt: [0; SIZE],
             mark: vec![0; SIZE],
             mark_gen: 0,
             nodes: 0,
@@ -745,7 +756,8 @@ impl Searcher {
         self.mark_gen
     }
 
-    fn order_score(&self, c: Pos, ply: usize, tt_move: Pos, my_caps: &[Pos], op_caps: &[Pos], my_threats: &[Pos]) -> i32 {
+    #[inline(always)]
+    fn order_score_fast(&self, c: Pos, ply: usize, tt_move: Pos, n_my: i32, n_op: i32, n_thr: i32) -> i32 {
         if c == tt_move {
             return 1 << 28;
         }
@@ -753,23 +765,30 @@ impl Searcher {
         let me = b.side as usize;
         let op = 1 - me;
         let ci = c as usize;
-        let mut s = ORD_ATT[b.p4[me][ci] as usize] + ORD_DEF[b.p4[op][ci] as usize];
-        let pp = b.pat_packed[ci];
+        let mut s = unsafe {
+            *ORD_ATT.get_unchecked(*b.p4[me].get_unchecked(ci) as usize)
+                + *ORD_DEF.get_unchecked(*b.p4[op].get_unchecked(ci) as usize)
+        };
+        let pp = unsafe { *b.pat_packed.get_unchecked(ci) };
         let ord_tab = &ORD_PAT_PACKED[me];
-        s += ord_tab[(pp & 0xFF) as usize]
-            + ord_tab[((pp >> 8) & 0xFF) as usize]
-            + ord_tab[((pp >> 16) & 0xFF) as usize]
-            + ord_tab[(pp >> 24) as usize];
-        if b.rules.captures {
-            let n = my_caps.iter().filter(|&&x| x == c).count() as i32;
-            if n > 0 {
-                s += if b.captures[me] as i32 + n >= 5 { 300000 } else { 500 + 450 * (b.captures[me] as i32 + n) * n };
+        s += unsafe {
+            *ord_tab.get_unchecked((pp & 0xFF) as usize)
+                + *ord_tab.get_unchecked(((pp >> 8) & 0xFF) as usize)
+                + *ord_tab.get_unchecked(((pp >> 16) & 0xFF) as usize)
+                + *ord_tab.get_unchecked((pp >> 24) as usize)
+        };
+        if (n_my | n_op | n_thr) != 0 {
+            if n_my > 0 {
+                s += if b.captures[me] as i32 + n_my >= 5 {
+                    300000
+                } else {
+                    500 + 450 * (b.captures[me] as i32 + n_my) * n_my
+                };
             }
-            let n = op_caps.iter().filter(|&&x| x == c).count() as i32;
-            if n > 0 {
-                s += 350 + 400 * (b.captures[op] as i32 + 1) * n;
+            if n_op > 0 {
+                s += 350 + 400 * (b.captures[op] as i32 + 1) * n_op;
             }
-            if my_threats.contains(&c) {
+            if n_thr > 0 {
                 s += 60 + 40 * b.captures[me] as i32;
             }
         }
@@ -778,11 +797,8 @@ impl Searcher {
         } else if self.killers[ply][1] == c {
             s += 200;
         }
-        let hist = if self.params.hmal {
-            (self.history[me][ci] >> 6).clamp(-250, 250)
-        } else {
-            (self.history[me][ci] >> 6).min(250)
-        };
+        let h = unsafe { *self.history[me].get_unchecked(ci) } >> 6;
+        let hist = if self.params.hmal { h.clamp(-250, 250) } else { h.min(250) };
         s + hist
     }
 
@@ -800,114 +816,244 @@ impl Searcher {
         let op = 1 - me;
         let (meu, opu) = (me as usize, op as usize);
         let captures_on = self.board.rules.captures;
-        let mut my_caps = Vec::new();
-        let mut my_threats = Vec::new();
-        let mut op_caps = Vec::new();
-        if captures_on {
-            self.board.capture_scan(me, Some(&mut my_caps), Some(&mut my_threats));
-            self.board.capture_scan(op, Some(&mut op_caps), None);
-        }
-        let g = self.next_mark();
-        let mut cands: Vec<Pos> = Vec::with_capacity(64);
-        let b = &self.board;
-        let add = |c: Pos, cands: &mut Vec<Pos>, mark: &mut Vec<u32>| {
-            if mark[c as usize] != g {
-                mark[c as usize] = g;
-                cands.push(c);
+        let mut my_caps = [0 as Pos; 128];
+        let mut my_threats = [0 as Pos; 256];
+        let mut op_touched = [0 as Pos; 128];
+        let (n_mc, n_mt, n_ot) = if captures_on {
+            self.board.capture_scan_fast(
+                me,
+                &mut my_caps,
+                &mut my_threats,
+                &mut op_touched,
+                &mut self.my_cap_cnt,
+                &mut self.my_thr_cnt,
+                &mut self.op_cap_cnt,
+            )
+        } else {
+            (0, 0, 0)
+        };
+        let my_caps = &my_caps[..n_mc];
+        let my_threats = &my_threats[..n_mt];
+        let op_touched = &op_touched[..n_ot];
+
+        let mut cands_arr = [0 as Pos; 361];
+        let mut ncands = 0usize;
+        let kind;
+        let fast_normal;
+        {
+            if self.board.pending == op + 1 {
+                kind = Gen::Break;
+                fast_normal = false;
+                let g = self.next_mark();
+                for &c in my_caps {
+                    let ci = c as usize;
+                    if self.mark[ci] != g {
+                        self.mark[ci] = g;
+                        cands_arr[ncands] = c;
+                        ncands += 1;
+                    }
+                }
+            } else if self.board.p4count[meu][P4_FIVE as usize] > 0
+                || (captures_on && self.board.captures[meu] >= 4 && !my_caps.is_empty())
+            {
+                kind = Gen::Win;
+                fast_normal = false;
+                let g = self.next_mark();
+                let b = &self.board;
+                if b.p4count[meu][P4_FIVE as usize] > 0 {
+                    for c in b.five_set[meu].iter() {
+                        let ci = c as usize;
+                        if self.mark[ci] != g {
+                            self.mark[ci] = g;
+                            cands_arr[ncands] = c;
+                            ncands += 1;
+                        }
+                    }
+                }
+                if b.captures[meu] >= 4 {
+                    for &c in my_caps {
+                        let ci = c as usize;
+                        if self.mark[ci] != g {
+                            self.mark[ci] = g;
+                            cands_arr[ncands] = c;
+                            ncands += 1;
+                        }
+                    }
+                }
+            } else if self.board.p4count[opu][P4_FIVE as usize] > 0 {
+                kind = Gen::Defend4;
+                fast_normal = false;
+                let g = self.next_mark();
+                let b = &self.board;
+                for c in b.five_set[opu].iter() {
+                    let ci = c as usize;
+                    if self.mark[ci] != g {
+                        self.mark[ci] = g;
+                        cands_arr[ncands] = c;
+                        ncands += 1;
+                    }
+                }
+                for &c in my_caps.iter().chain(my_threats.iter()) {
+                    let ci = c as usize;
+                    if self.mark[ci] != g {
+                        self.mark[ci] = g;
+                        cands_arr[ncands] = c;
+                        ncands += 1;
+                    }
+                }
+            } else if self.board.p4count[opu][P4_F4 as usize] + self.board.p4count[opu][P4_B4_F3 as usize] > 0 {
+                kind = Gen::Defend3;
+                fast_normal = false;
+                let g = self.next_mark();
+                let b = &self.board;
+                for c in b.four_set[opu].iter().chain(b.four_set[meu].iter()) {
+                    let ci = c as usize;
+                    if self.mark[ci] != g {
+                        self.mark[ci] = g;
+                        cands_arr[ncands] = c;
+                        ncands += 1;
+                    }
+                }
+                for &c in my_caps.iter().chain(my_threats.iter()) {
+                    let ci = c as usize;
+                    if self.mark[ci] != g {
+                        self.mark[ci] = g;
+                        cands_arr[ncands] = c;
+                        ncands += 1;
+                    }
+                }
+            } else {
+                kind = Gen::Normal;
+                if self.board.rules.pro > 0 && self.board.ply() == 2 {
+                    fast_normal = false;
+                    let g = self.next_mark();
+                    let b = &self.board;
+                    for c in b.cand_set.iter() {
+                        self.mark[c as usize] = g;
+                        cands_arr[ncands] = c;
+                        ncands += 1;
+                    }
+                    let r = b.rules.pro as usize;
+                    for c in all_positions() {
+                        let d = king_distance(c, center());
+                        let ci = c as usize;
+                        if b.cells[ci] == EMPTY && (r..=r + 1).contains(&d) && self.mark[ci] != g {
+                            self.mark[ci] = g;
+                            cands_arr[ncands] = c;
+                            ncands += 1;
+                        }
+                    }
+                } else {
+                    fast_normal = true;
+                }
             }
+        }
+
+        let want_pol = (self.params.pol > 0 || self.params.polr > 0) && matches!(kind, Gen::Normal | Gen::Defend3);
+        let pol_opt = if want_pol { crate::policy::policy() } else { None };
+        let cap0 = match pol_opt {
+            Some(pol) if captures_on => pol.zero_cap_score(self.board.captures[meu], self.board.captures[opu]),
+            _ => 0,
         };
 
-        let kind;
-        if b.pending == op + 1 {
-            kind = Gen::Break;
-            for &c in &my_caps {
-                add(c, &mut cands, &mut self.mark);
-            }
-        } else if b.p4count[meu][P4_FIVE as usize] > 0 || (captures_on && b.captures[meu] >= 4 && !my_caps.is_empty()) {
-            kind = Gen::Win;
-            if b.p4count[meu][P4_FIVE as usize] > 0 {
-                for c in b.five_set[meu].iter() {
-                    add(c, &mut cands, &mut self.mark);
+        self.pol_buf.clear();
+        let mut best_pol = i32::MIN;
+        if fast_normal {
+            // Directly iterate `cand_set`: already empty, near > 0, deduplicated, ascending Pos order.
+            let cand_set = self.board.cand_set;
+            for c in cand_set.iter() {
+                if self.board.is_legal(c, me) {
+                    let ci = c as usize;
+                    let (n_my, n_op, n_thr) = if captures_on {
+                        unsafe {
+                            (
+                                *self.my_cap_cnt.get_unchecked(ci) as usize,
+                                *self.op_cap_cnt.get_unchecked(ci) as usize,
+                                *self.my_thr_cnt.get_unchecked(ci) as usize,
+                            )
+                        }
+                    } else {
+                        (0, 0, 0)
+                    };
+                    let s = self.order_score_fast(c, ply, tt_move, n_my as i32, n_op as i32, n_thr as i32);
+                    if let Some(pol) = pol_opt {
+                        let v = pol.score_with_counts(&self.board, ci, meu, opu, n_my, n_op, n_thr, cap0);
+                        self.pol_buf.push(v);
+                        best_pol = best_pol.max(v);
+                    }
+                    out.push((c, s));
                 }
-            }
-            if b.captures[meu] >= 4 {
-                for &c in &my_caps {
-                    add(c, &mut cands, &mut self.mark);
-                }
-            }
-        } else if b.p4count[opu][P4_FIVE as usize] > 0 {
-            kind = Gen::Defend4;
-            for c in b.five_set[opu].iter() {
-                add(c, &mut cands, &mut self.mark);
-            }
-            for &c in my_caps.iter().chain(my_threats.iter()) {
-                add(c, &mut cands, &mut self.mark);
-            }
-        } else if b.p4count[opu][P4_F4 as usize] + b.p4count[opu][P4_B4_F3 as usize] > 0 {
-            kind = Gen::Defend3;
-            // Cells where the opponent would make a four (this includes every
-            // way to stop the open three) plus our own four-making moves.
-            for c in b.four_set[opu].iter().chain(b.four_set[meu].iter()) {
-                add(c, &mut cands, &mut self.mark);
-            }
-            for &c in my_caps.iter().chain(my_threats.iter()) {
-                add(c, &mut cands, &mut self.mark);
             }
         } else {
-            kind = Gen::Normal;
-            for c in all_positions() {
-                let ci = c as usize;
-                if b.cells[ci] == EMPTY && b.near[ci] > 0 {
-                    add(c, &mut cands, &mut self.mark);
-                }
-            }
-            // Pro opening: Black's second stone must stay away from the centre,
-            // where few cells near the stones are legal; offer the nearest ring.
-            if b.rules.pro > 0 && b.ply() == 2 {
-                let r = b.rules.pro as usize;
-                for c in all_positions() {
-                    let d = king_distance(c, center());
-                    if b.cells[c as usize] == EMPTY && (r..=r + 1).contains(&d) {
-                        add(c, &mut cands, &mut self.mark);
+            for &c in &cands_arr[..ncands] {
+                if self.board.is_legal(c, me) {
+                    let ci = c as usize;
+                    let (n_my, n_op, n_thr) = if captures_on {
+                        unsafe {
+                            (
+                                *self.my_cap_cnt.get_unchecked(ci) as usize,
+                                *self.op_cap_cnt.get_unchecked(ci) as usize,
+                                *self.my_thr_cnt.get_unchecked(ci) as usize,
+                            )
+                        }
+                    } else {
+                        (0, 0, 0)
+                    };
+                    let s = self.order_score_fast(c, ply, tt_move, n_my as i32, n_op as i32, n_thr as i32);
+                    if let Some(pol) = pol_opt {
+                        let v = pol.score_with_counts(&self.board, ci, meu, opu, n_my, n_op, n_thr, cap0);
+                        self.pol_buf.push(v);
+                        best_pol = best_pol.max(v);
                     }
+                    out.push((c, s));
                 }
             }
         }
 
-        for &c in &cands {
-            if self.board.is_legal(c, me) {
-                let s = self.order_score(c, ply, tt_move, &my_caps, &op_caps, &my_threats);
-                out.push((c, s));
+        // Clear only the touched capture/threat counts (typically 0..10 cells).
+        if captures_on {
+            for &c in my_caps {
+                self.my_cap_cnt[c as usize] = 0;
+            }
+            for &c in my_threats {
+                self.my_thr_cnt[c as usize] = 0;
+            }
+            for &c in op_touched {
+                self.op_cap_cnt[c as usize] = 0;
             }
         }
-        // Learned ordering: a bonus <= 0 relative to the best policy score,
-        // removed again after sorting and truncation.
-        let mut pol_bonus = [0i32; SIZE];
-        let use_pol =
-            (self.params.pol > 0 || self.params.polr > 0) && matches!(kind, Gen::Normal | Gen::Defend3) && out.len() > 1;
+
+        let use_pol = pol_opt.is_some() && out.len() > 1;
         if use_pol {
-            if let Some(pol) = crate::policy::policy() {
-                let b = &self.board;
-                let mut best = i32::MIN;
-                for m in out.iter() {
-                    let v = pol.score_at(b, m.0, &my_caps, &op_caps, &my_threats);
-                    pol_bonus[m.0 as usize] = v;
-                    best = best.max(v);
+            let k = self.params.pol as i64;
+            if self.params.polr > 0 {
+                if self.pol_drop.is_empty() {
+                    self.pol_drop = vec![[0; SIZE]; MAX_PLY + 1];
                 }
-                let k = self.params.pol as i64;
                 let drops = &mut self.pol_drop[ply];
-                for m in out.iter_mut() {
-                    drops[m.0 as usize] = best - pol_bonus[m.0 as usize];
+                for (m, &pv) in out.iter_mut().zip(self.pol_buf.iter()) {
+                    drops[m.0 as usize] = best_pol - pv;
                     if m.0 == tt_move {
-                        pol_bonus[m.0 as usize] = 0;
+                        self.pol_bonus_lut[m.0 as usize] = 0;
                         continue;
                     }
-                    let bonus = ((pol_bonus[m.0 as usize] - best) as i64 * k / 256) as i32;
-                    pol_bonus[m.0 as usize] = bonus;
+                    let bonus = ((pv - best_pol) as i64 * k / 256) as i32;
+                    self.pol_bonus_lut[m.0 as usize] = bonus;
+                    m.1 += bonus;
+                }
+            } else {
+                for (m, &pv) in out.iter_mut().zip(self.pol_buf.iter()) {
+                    if m.0 == tt_move {
+                        self.pol_bonus_lut[m.0 as usize] = 0;
+                        continue;
+                    }
+                    let bonus = ((pv - best_pol) as i64 * k / 256) as i32;
+                    self.pol_bonus_lut[m.0 as usize] = bonus;
                     m.1 += bonus;
                 }
             }
         }
+
         let mut narrow = false;
         if ply == 0 && matches!(kind, Gen::Normal | Gen::Defend3) {
             if let Some(prior) = &self.prior {
@@ -929,6 +1075,7 @@ impl Searcher {
                 }
             }
         }
+
         out.sort_unstable_by(|a, b| b.1.cmp(&a.1));
         let w = self.params.width[ply.min(self.params.width.len() - 1)].max(self.params.wmin);
         let cap = match kind {
@@ -939,9 +1086,10 @@ impl Searcher {
         out.truncate(cap);
         if use_pol {
             for m in out.iter_mut() {
-                m.1 -= pol_bonus[m.0 as usize];
+                m.1 -= self.pol_bonus_lut[m.0 as usize];
             }
         }
+
         if narrow {
             if let Some(prior) = &self.prior {
                 let (keep, cut) = (self.params.tf_keep, self.params.tf_cut as f32 / 10000.0);
@@ -975,14 +1123,11 @@ impl Searcher {
             return false;
         }
         if b.rules.captures {
-            let mut caps = Vec::new();
-            for p in [me, 1 - me] {
-                if b.captures[p as usize] >= 4 {
-                    b.capture_moves(p, &mut caps);
-                    if !caps.is_empty() {
-                        return false;
-                    }
-                }
+            if b.captures[meu] >= 4 && b.has_capture_move(me) {
+                return false;
+            }
+            if b.captures[opu] >= 4 && b.has_capture_move(1 - me) {
+                return false;
             }
         }
         true
@@ -1504,12 +1649,8 @@ impl Searcher {
         }
 
         // Winning by the fifth capture.
-        if captures_on && self.board.captures[meu] >= 4 {
-            let mut caps = Vec::new();
-            self.board.capture_moves(me, &mut caps);
-            if !caps.is_empty() {
-                return MATE - ply as i32 - 1;
-            }
+        if captures_on && self.board.captures[meu] >= 4 && self.board.has_capture_move(me) {
+            return MATE - ply as i32 - 1;
         }
 
         // Completing a five.
@@ -1518,8 +1659,15 @@ impl Searcher {
             if !captures_on {
                 return MATE - ply as i32 - 1;
             }
-            let fives: Vec<Pos> = self.board.five_set[meu].iter().collect();
-            for c in fives {
+            let mut fives = [0 as Pos; 32];
+            let mut nf = 0usize;
+            for c in self.board.five_set[meu].iter() {
+                if nf < fives.len() {
+                    fives[nf] = c;
+                    nf += 1;
+                }
+            }
+            for &c in &fives[..nf] {
                 if self.board.is_legal(c, me) {
                     let st = self.board.make(c);
                     self.board.unmake();
@@ -1536,24 +1684,52 @@ impl Searcher {
         // Opponent threatens five: we must block.
         let nf = self.board.p4count[opu][P4_FIVE as usize];
         if nf > 0 {
-            let mut blocks: Vec<Pos> = self.board.five_set[opu].iter().collect();
-            let mut caps = Vec::new();
-            if captures_on {
-                self.board.capture_moves(me, &mut caps);
+            let mut blocks = [0 as Pos; 64];
+            let mut nb = 0usize;
+            for c in self.board.five_set[opu].iter() {
+                if nb < blocks.len() {
+                    blocks[nb] = c;
+                    nb += 1;
+                }
             }
-            if blocks.len() >= 2 && caps.is_empty() {
+            let mut caps = [0 as Pos; 64];
+            let mut nc = 0usize;
+            if captures_on {
+                let me_s = stone(me);
+                let op_s = stone(op);
+                for p in self.board.stone_set[opu].iter() {
+                    let s = p as isize;
+                    for &d in &DIR {
+                        if self.board.cells[(s + d) as usize] != op_s {
+                            continue;
+                        }
+                        let a = (s - d) as usize;
+                        let bl = (s + 2 * d) as usize;
+                        let (ca, cb) = (self.board.cells[a], self.board.cells[bl]);
+                        if ca == me_s && cb == EMPTY && nc < caps.len() {
+                            caps[nc] = bl as Pos;
+                            nc += 1;
+                        } else if cb == me_s && ca == EMPTY && nc < caps.len() {
+                            caps[nc] = a as Pos;
+                            nc += 1;
+                        }
+                    }
+                }
+            }
+            if nb >= 2 && nc == 0 {
                 return -(MATE - ply as i32 - 2);
             }
             if qd >= self.params.qdepth + 2 {
                 return self.evaluate() - 2000;
             }
-            for &c in &caps {
-                if !blocks.contains(&c) {
-                    blocks.push(c);
+            for &c in &caps[..nc] {
+                if nb < blocks.len() && !blocks[..nb].contains(&c) {
+                    blocks[nb] = c;
+                    nb += 1;
                 }
             }
             let mut best = -(MATE - ply as i32 - 2);
-            for c in blocks {
+            for &c in &blocks[..nb] {
                 if !self.board.is_legal(c, me) {
                     continue;
                 }

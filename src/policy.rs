@@ -127,6 +127,51 @@ impl Policy {
         s
     }
 
+    /// Fast score using precomputed capture/threat counts for cell `ci`
+    /// (same exact value as `score_at`).
+    #[inline(always)]
+    pub fn score_with_counts(
+        &self,
+        b: &Board,
+        ci: usize,
+        me: usize,
+        op: usize,
+        n_my: usize,
+        n_op: usize,
+        n_thr: usize,
+        cap0: i32,
+    ) -> i32 {
+        let raw = &self.raw[me];
+        let k = b.keys_at(ci);
+        let mut s = unsafe {
+            *self.combo.get_unchecked(*b.p4[me].get_unchecked(ci) as usize * NP4 + *b.p4[op].get_unchecked(ci) as usize)
+                + *raw.get_unchecked(k[0] as usize) as i32
+                + *raw.get_unchecked(k[1] as usize) as i32
+                + *raw.get_unchecked(k[2] as usize) as i32
+                + *raw.get_unchecked(k[3] as usize) as i32
+        };
+        if b.rules.captures {
+            if (n_my | n_op | n_thr) == 0 {
+                s += cap0;
+            } else {
+                s += unsafe {
+                    *self.mycap.get_unchecked(cap_index(n_my, b.captures[me]) as usize)
+                        + *self.opcap.get_unchecked(cap_index(n_op, b.captures[op]) as usize)
+                        + *self.thr.get_unchecked(cap_index(n_thr, b.captures[me]) as usize)
+                };
+            }
+        }
+        s
+    }
+
+    /// Precomputed capture score when `(n_my, n_op, n_thr) == (0, 0, 0)`.
+    #[inline(always)]
+    pub fn zero_cap_score(&self, my_captured: u8, op_captured: u8) -> i32 {
+        self.mycap[cap_index(0, my_captured) as usize]
+            + self.opcap[cap_index(0, op_captured) as usize]
+            + self.thr[cap_index(0, my_captured) as usize]
+    }
+
     /// File format: `GPL1`, then little-endian i16 line[LINE], i32 combo[COMBO],
     /// i32 mycap[CAP], i32 opcap[CAP], i32 thr[CAP].
     pub fn parse(data: &[u8]) -> Option<Policy> {
