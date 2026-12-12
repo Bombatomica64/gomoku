@@ -514,22 +514,6 @@ enum Gen {
 //              none F2  B3 F2x2 B3+  F3  F3+ F3x2  B4   B4+  B4F3   F4     FIVE
 const ORD_ATT: [i32; NP4] = [0, 20, 30, 70, 90, 400, 650, 750, 450, 1200, 6000, 12000, 200000];
 const ORD_DEF: [i32; NP4] = [0, 10, 15, 40, 50, 300, 450, 500, 250, 700, 4000, 6000, 100000];
-const ORD_PAT: [i32; NPAT] = [0, 1, 2, 3, 6, 6, 14, 14, 30, 40];
-/// Precomputed `ORD_PAT[me] + ORD_PAT[op] / 2` indexed by `[me][packed_pat]` (where `packed = pat0 | (pat1 << 4)`).
-const ORD_PAT_PACKED: [[i32; 256]; 2] = {
-    let mut t = [[0i32; 256]; 2];
-    let mut p = 0usize;
-    while p < 256 {
-        let a = p & 0x0F;
-        let b = p >> 4;
-        if a < NPAT && b < NPAT {
-            t[0][p] = ORD_PAT[a] + ORD_PAT[b] / 2;
-            t[1][p] = ORD_PAT[b] + ORD_PAT[a] / 2;
-        }
-        p += 1;
-    }
-    t
-};
 
 /// Precomputed `ln(depth) * ln(idx + 1)` table for `lmr2`.
 fn lmr_log(depth: i32, idx: usize) -> f32 {
@@ -751,7 +735,7 @@ impl Searcher {
     }
 
     #[inline(always)]
-    fn order_score_fast(&self, c: Pos, ply: usize, tt_move: Pos, n_my: i32, n_op: i32, n_thr: i32) -> i32 {
+    fn order_score_fast(&self, c: Pos, ply: usize, tt_move: Pos, n_my: i32, n_op: i32, n_thr: i32, ord_pat: i32) -> i32 {
         if c == tt_move {
             return 1 << 28;
         }
@@ -762,15 +746,7 @@ impl Searcher {
         let mut s = unsafe {
             *ORD_ATT.get_unchecked(*b.p4[me].get_unchecked(ci) as usize)
                 + *ORD_DEF.get_unchecked(*b.p4[op].get_unchecked(ci) as usize)
-        };
-        let pp = unsafe { *b.pat_packed.get_unchecked(ci) };
-        let ord_tab = &ORD_PAT_PACKED[me];
-        s += unsafe {
-            *ord_tab.get_unchecked((pp & 0xFF) as usize)
-                + *ord_tab.get_unchecked(((pp >> 8) & 0xFF) as usize)
-                + *ord_tab.get_unchecked(((pp >> 16) & 0xFF) as usize)
-                + *ord_tab.get_unchecked((pp >> 24) as usize)
-        };
+        } + ord_pat;
         if (n_my | n_op | n_thr) != 0 {
             if n_my > 0 {
                 s += if b.captures[me] as i32 + n_my >= 5 {
@@ -950,15 +926,15 @@ impl Searcher {
         let mut best_pol = i32::MIN;
         if fast_normal {
             // Directly iterate `cand_set`: already empty, near > 0, deduplicated, ascending Pos order.
-            // Zero `capture_scan`: capture/threat counts come straight from `Policy::raw_packed` (or `cap_info`).
+            // Zero `capture_scan`: capture/threat counts and `ord_pat` come straight from `Policy::raw_packed`.
             let cand_set = self.board.cand_set;
             if let Some(pol) = pol_opt {
                 for c in cand_set.iter() {
                     if self.board.is_legal(c, me) {
                         let ci = c as usize;
-                        let (v, n_my, n_op, n_thr) = pol.score_and_caps(&self.board, ci, meu, opu, cap0);
+                        let (v, n_my, n_op, n_thr, ord_pat) = pol.score_and_caps(&self.board, ci, meu, opu, cap0);
                         let (n_my, n_op, n_thr) = if captures_on { (n_my as i32, n_op as i32, n_thr as i32) } else { (0, 0, 0) };
-                        let s = self.order_score_fast(c, ply, tt_move, n_my, n_op, n_thr);
+                        let s = self.order_score_fast(c, ply, tt_move, n_my, n_op, n_thr, ord_pat);
                         self.pol_buf.push(v);
                         best_pol = best_pol.max(v);
                         out.push((c, s));
@@ -974,7 +950,8 @@ impl Searcher {
                         } else {
                             (0, 0, 0)
                         };
-                        let s = self.order_score_fast(c, ply, tt_move, n_my, n_op, n_thr);
+                        let ord_pat = self.board.ord_pat_sum(ci, meu);
+                        let s = self.order_score_fast(c, ply, tt_move, n_my, n_op, n_thr, ord_pat);
                         out.push((c, s));
                     }
                 }
@@ -983,9 +960,9 @@ impl Searcher {
             for &c in &cands_arr[..ncands] {
                 if self.board.is_legal(c, me) {
                     let ci = c as usize;
-                    let (v, n_my, n_op, n_thr) = pol.score_and_caps(&self.board, ci, meu, opu, cap0);
+                    let (v, n_my, n_op, n_thr, ord_pat) = pol.score_and_caps(&self.board, ci, meu, opu, cap0);
                     let (n_my, n_op, n_thr) = if captures_on { (n_my as i32, n_op as i32, n_thr as i32) } else { (0, 0, 0) };
-                    let s = self.order_score_fast(c, ply, tt_move, n_my, n_op, n_thr);
+                    let s = self.order_score_fast(c, ply, tt_move, n_my, n_op, n_thr, ord_pat);
                     self.pol_buf.push(v);
                     best_pol = best_pol.max(v);
                     out.push((c, s));
@@ -1001,7 +978,8 @@ impl Searcher {
                     } else {
                         (0, 0, 0)
                     };
-                    let s = self.order_score_fast(c, ply, tt_move, n_my, n_op, n_thr);
+                    let ord_pat = self.board.ord_pat_sum(ci, meu);
+                    let s = self.order_score_fast(c, ply, tt_move, n_my, n_op, n_thr, ord_pat);
                     out.push((c, s));
                 }
             }

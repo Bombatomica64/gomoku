@@ -47,11 +47,20 @@ pub const P4_NAMES: [&str; NP4] = [
     "none", "F2", "B3", "F2x2", "B3+", "F3", "F3+", "F3x2", "B4", "B4+", "B4F3", "F4", "FIVE",
 ];
 
+pub const ORD_PAT: [i32; NPAT] = [0, 1, 2, 3, 6, 6, 14, 14, 30, 40];
+
 pub struct Tables {
     /// pattern[player][key]
     pub pattern: [Vec<u8>; 2],
     /// Packed patterns: `pattern[0][key] | (pattern[1][key] << 4)` (64 KB, 1 lookup for both players).
     pub pattern_packed: Vec<u8>,
+    /// Packed P4-relevant patterns: `PAT_R[pattern[0][key]] | (PAT_R[pattern[1][key]] << 4)` (64 KB).
+    /// Collapses `NONE/B1/F1/B2` to 0 so NN-mode `Board::make`/`unmake` skips non-threat updates.
+    pub pat_r_packed: Vec<u8>,
+    /// 8 KB L1-resident bitset: bit `k` is set iff `pat_r_packed[k] != 0`.
+    pub has_p4_pat: Box<[u64; 1024]>,
+    /// Precomputed `ORD_PAT[pat_me] + ORD_PAT[pat_op] / 2` per `[me][key]` (values `0..=60`).
+    pub ord_pat_key: [Vec<u8>; 2],
     /// free_three[player][key]: playing the centre forms a free three
     /// (an alignment that can become `.XXXX.` with one more stone), exactly as
     /// the subject's double-three rule defines it.
@@ -64,6 +73,13 @@ pub struct Tables {
     /// bits 0..2: black captures (0..=2), bits 2..4: white captures (0..=2),
     /// bits 4..6: black capture threats (0..=2), bits 6..8: white capture threats (0..=2).
     pub cap_info: Vec<u8>,
+}
+
+impl Tables {
+    #[inline(always)]
+    pub fn has_p4(&self, key: u16) -> bool {
+        unsafe { (*self.has_p4_pat.get_unchecked((key >> 6) as usize) >> (key & 63)) & 1 != 0 }
+    }
 }
 
 static TABLES: OnceLock<Tables> = OnceLock::new();
@@ -89,6 +105,15 @@ pub fn combo_fast_u32(t: &Tables, cell_pat: u32, shift: u32) -> u8 {
         | (PAT_R[((v >> 16) & 0xF) as usize] << 3)
         | PAT_R[(v >> 24) as usize];
     // SAFETY: each PAT_R entry is in 0..=6 < 8, so idx < 4096 == combo_fast.len().
+    unsafe { *t.combo_fast.get_unchecked(idx) }
+}
+
+/// Fast combined P4 lookup when `cell_pat_r` already stores `PAT_R` nibbles (`0..=6`).
+#[inline(always)]
+pub fn combo_fast_r(t: &Tables, cell_pat_r: u32, shift: u32) -> u8 {
+    let v = (cell_pat_r >> shift) & 0x0707_0707;
+    let idx = (((v & 7) << 9) | (((v >> 8) & 7) << 6) | (((v >> 16) & 7) << 3) | (v >> 24)) as usize;
+    // SAFETY: each nibble is in 0..=6 < 8, so idx < 4096 == combo_fast.len().
     unsafe { *t.combo_fast.get_unchecked(idx) }
 }
 
@@ -262,9 +287,21 @@ fn build() -> Tables {
         }
     }
     let mut pattern_packed = vec![0u8; 65536];
+    let mut pat_r_packed = vec![0u8; 65536];
+    let mut has_p4_pat = Box::new([0u64; 1024]);
+    let mut ord_pat_key = [vec![0u8; 65536], vec![0u8; 65536]];
     let mut cap_info = vec![0u8; 65536];
     for key in 0..65536usize {
-        pattern_packed[key] = pattern[0][key] | (pattern[1][key] << 4);
+        let p0 = pattern[0][key];
+        let p1 = pattern[1][key];
+        pattern_packed[key] = p0 | (p1 << 4);
+        let pr = (PAT_R[p0 as usize] as u8) | ((PAT_R[p1 as usize] as u8) << 4);
+        pat_r_packed[key] = pr;
+        if pr != 0 {
+            has_p4_pat[key >> 6] |= 1u64 << (key & 63);
+        }
+        ord_pat_key[0][key] = (ORD_PAT[p0 as usize] + ORD_PAT[p1 as usize] / 2) as u8;
+        ord_pat_key[1][key] = (ORD_PAT[p1 as usize] + ORD_PAT[p0 as usize] / 2) as u8;
         // Slots along a line: left (-1,-2,-3) are slots (3,2,1); right (+1,+2,+3) are slots (4,5,6).
         let sl = |s: u32| ((key >> (2 * s)) & 3) as u8;
         let (l1, l2, l3) = (sl(3), sl(2), sl(1));
@@ -311,7 +348,7 @@ fn build() -> Tables {
             }
         }
     }
-    Tables { pattern, pattern_packed, free_three, combo, combo_fast, cap_info }
+    Tables { pattern, pattern_packed, pat_r_packed, has_p4_pat, ord_pat_key, free_three, combo, combo_fast, cap_info }
 }
 
 #[cfg(test)]

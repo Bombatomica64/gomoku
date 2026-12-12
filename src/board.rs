@@ -338,7 +338,24 @@ impl Board {
     /// Pattern of `player` (0 black, 1 white) at cell `c` in direction `d`.
     #[inline(always)]
     pub fn pat_at(&self, player: usize, c: usize, d: usize) -> u8 {
-        ((self.pat_packed[c] >> (d * 8 + player * 4)) & 0x0F) as u8
+        if self.cells[c] != EMPTY {
+            return 0;
+        }
+        unsafe { *tables().pattern[player].get_unchecked(*self.keys.get_unchecked(c).get_unchecked(d) as usize) }
+    }
+
+    /// Precomputed `sum_d (ORD_PAT[pat_me] + ORD_PAT[pat_op] / 2)` for empty cell `ci`
+    /// directly from its 4 line keys (fallback when `Policy::score_and_caps` is not used).
+    #[inline(always)]
+    pub fn ord_pat_sum(&self, ci: usize, me: usize) -> i32 {
+        let tab = &tables().ord_pat_key[me];
+        let k = self.keys_at(ci);
+        unsafe {
+            *tab.get_unchecked(k[0] as usize) as i32
+                + *tab.get_unchecked(k[1] as usize) as i32
+                + *tab.get_unchecked(k[2] as usize) as i32
+                + *tab.get_unchecked(k[3] as usize) as i32
+        }
     }
 
     /// Turn the learned evaluation on or off, selecting primary (`alt = false`)
@@ -353,9 +370,31 @@ impl Board {
         }
         if let Some(m) = crate::nn::model_by(alt) {
             self.nn = Some(m.new_state(&self.cells));
-            self.eval_dirty = true;
+            if !self.eval_dirty {
+                self.eval_dirty = true;
+                self.recompute_pat_r();
+            }
         } else if self.eval_dirty {
             self.ensure_eval_sum();
+        }
+    }
+
+    fn recompute_pat_r(&mut self) {
+        let t = tables();
+        let tab = t.pat_r_packed.as_ptr();
+        for p in all_positions() {
+            let c = p as usize;
+            if self.cells[c] == EMPTY {
+                let k = self.keys[c];
+                unsafe {
+                    self.pat_packed[c] = (*tab.add(k[0] as usize) as u32)
+                        | ((*tab.add(k[1] as usize) as u32) << 8)
+                        | ((*tab.add(k[2] as usize) as u32) << 16)
+                        | ((*tab.add(k[3] as usize) as u32) << 24);
+                }
+            } else {
+                self.pat_packed[c] = 0;
+            }
         }
     }
 
@@ -369,12 +408,21 @@ impl Board {
     }
 
     fn recompute_eval_sum(&mut self) {
+        let t = tables();
+        let tab = t.pattern_packed.as_ptr();
         self.eval_sum = [0; 2];
         self.val = [[0; SIZE]; 2];
         for p in all_positions() {
             let c = p as usize;
             if self.cells[c] == EMPTY {
-                let cp = self.pat_packed[c];
+                let k = self.keys[c];
+                let cp = unsafe {
+                    (*tab.add(k[0] as usize) as u32)
+                        | ((*tab.add(k[1] as usize) as u32) << 8)
+                        | ((*tab.add(k[2] as usize) as u32) << 16)
+                        | ((*tab.add(k[3] as usize) as u32) << 24)
+                };
+                self.pat_packed[c] = cp;
                 for pl in 0..2 {
                     let v = (cp >> (pl * 4)) & 0x0F0F_0F0F;
                     let code = self.p4[pl][c];
@@ -386,6 +434,8 @@ impl Board {
                     self.val[pl][c] = val;
                     self.eval_sum[pl] += val;
                 }
+            } else {
+                self.pat_packed[c] = 0;
             }
         }
         self.eval_dirty = false;
@@ -445,7 +495,11 @@ impl Board {
     fn refresh_pat(&mut self, c: usize, d: usize) -> u8 {
         let t = tables();
         let k = self.keys[c][d] as usize;
-        let packed = unsafe { *t.pattern_packed.get_unchecked(k) };
+        let packed = if self.eval_dirty {
+            unsafe { *t.pat_r_packed.get_unchecked(k) }
+        } else {
+            unsafe { *t.pattern_packed.get_unchecked(k) }
+        };
         let sh = (d * 8) as u32;
         let cp = self.pat_packed[c];
         let old = ((cp >> sh) & 0xFF) as u8;
@@ -457,7 +511,11 @@ impl Board {
     fn refresh_cell_player(&mut self, c: usize, p: usize, t: &Tables) {
         let cp = self.pat_packed[c];
         let sh = (p * 4) as u32;
-        let code = combo_fast_u32(t, cp, sh);
+        let code = if self.eval_dirty {
+            combo_fast_r(t, cp, sh)
+        } else {
+            combo_fast_u32(t, cp, sh)
+        };
         let old = self.p4[p][c];
         if old != code {
             self.p4count[p][old as usize] -= 1;
@@ -498,7 +556,11 @@ impl Board {
         p4_ptr: &mut *mut (u16, u8, u8),
     ) {
         let sh = (p * 4) as u32;
-        let code = combo_fast_u32(t, cell_pat, sh);
+        let code = if TRACK_EVAL {
+            combo_fast_u32(t, cell_pat, sh)
+        } else {
+            combo_fast_r(t, cell_pat, sh)
+        };
         let old = *self.p4[p].get_unchecked(c);
         if old != code {
             (*p4_ptr).write((c as u16, p as u8, old));
@@ -580,7 +642,7 @@ impl Board {
 
         let diff = code as u16;
         let t = tables();
-        let pat_tab = t.pattern_packed.as_ptr();
+        let pat_tab = if TRACK_EVAL { t.pattern_packed.as_ptr() } else { t.pat_r_packed.as_ptr() };
         let mut empties = [(0u16, 0u8, 0u16); 32];
         let mut ne = 0usize;
 
@@ -599,9 +661,10 @@ impl Board {
                         break;
                     }
                     let kp = self.keys.get_unchecked_mut(cu).get_unchecked_mut(d);
-                    let nk = *kp ^ (diff << (2 * (k + 3)));
+                    let ok = *kp;
+                    let nk = ok ^ (diff << (2 * (k + 3)));
                     *kp = nk;
-                    if content == EMPTY {
+                    if content == EMPTY && (TRACK_EVAL || t.has_p4(ok) || t.has_p4(nk)) {
                         *empties.get_unchecked_mut(ne) = (cu as u16, d as u8, nk);
                         ne += 1;
                     }
@@ -615,9 +678,10 @@ impl Board {
                         break;
                     }
                     let kp = self.keys.get_unchecked_mut(cu).get_unchecked_mut(d);
-                    let nk = *kp ^ (diff << (2 * (4 - k)));
+                    let ok = *kp;
+                    let nk = ok ^ (diff << (2 * (4 - k)));
                     *kp = nk;
-                    if content == EMPTY {
+                    if content == EMPTY && (TRACK_EVAL || t.has_p4(ok) || t.has_p4(nk)) {
                         *empties.get_unchecked_mut(ne) = (cu as u16, d as u8, nk);
                         ne += 1;
                     }
@@ -682,7 +746,7 @@ impl Board {
 
         let diff = old_code as u16;
         let t = tables();
-        let pat_tab = t.pattern_packed.as_ptr();
+        let pat_tab = if TRACK_EVAL { t.pattern_packed.as_ptr() } else { t.pat_r_packed.as_ptr() };
         let mut empties = [(0u16, 0u8, 0u16); 32];
         let mut ne = 0usize;
 
@@ -701,9 +765,10 @@ impl Board {
                         break;
                     }
                     let kp = self.keys.get_unchecked_mut(cu).get_unchecked_mut(d);
-                    let nk = *kp ^ (diff << (2 * (k + 3)));
+                    let ok = *kp;
+                    let nk = ok ^ (diff << (2 * (k + 3)));
                     *kp = nk;
-                    if content == EMPTY {
+                    if content == EMPTY && (TRACK_EVAL || t.has_p4(ok) || t.has_p4(nk)) {
                         *empties.get_unchecked_mut(ne) = (cu as u16, d as u8, nk);
                         ne += 1;
                     }
@@ -717,9 +782,10 @@ impl Board {
                         break;
                     }
                     let kp = self.keys.get_unchecked_mut(cu).get_unchecked_mut(d);
-                    let nk = *kp ^ (diff << (2 * (4 - k)));
+                    let ok = *kp;
+                    let nk = ok ^ (diff << (2 * (4 - k)));
                     *kp = nk;
-                    if content == EMPTY {
+                    if content == EMPTY && (TRACK_EVAL || t.has_p4(ok) || t.has_p4(nk)) {
                         *empties.get_unchecked_mut(ne) = (cu as u16, d as u8, nk);
                         ne += 1;
                     }
@@ -763,8 +829,12 @@ impl Board {
                 pat_ptr.write((s as u16, 0));
                 pat_ptr = pat_ptr.add(1);
                 *self.pat_packed.get_unchecked_mut(s) = new_cp;
-                self.refresh_cell_player_logged::<TRACK_EVAL>(s, 0, new_cp, t, &mut p4_ptr);
-                self.refresh_cell_player_logged::<TRACK_EVAL>(s, 1, new_cp, t, &mut p4_ptr);
+                if TRACK_EVAL || (new_cp & 0x0F0F_0F0F) != 0 {
+                    self.refresh_cell_player_logged::<TRACK_EVAL>(s, 0, new_cp, t, &mut p4_ptr);
+                }
+                if TRACK_EVAL || (new_cp & 0xF0F0_F0F0) != 0 {
+                    self.refresh_cell_player_logged::<TRACK_EVAL>(s, 1, new_cp, t, &mut p4_ptr);
+                }
             }
             self.pat_undo.set_len(pat_ptr.offset_from(pat_base) as usize);
             self.p4_undo.set_len(p4_ptr.offset_from(p4_base) as usize);
@@ -992,13 +1062,17 @@ impl Board {
 
     pub fn has_five(&self, player: u8) -> bool {
         let code = stone(player);
-        all_positions().any(|p| {
+        for p in self.stone_set[player as usize].iter() {
             let s = p as usize;
-            self.cells[s] == code
-                && DIR.iter().any(|&d| {
-                    self.cells[(s as isize - d) as usize] != code && self.run_len(s, d, code) >= 5
-                })
-        })
+            for &d in &DIR {
+                if unsafe { *self.cells.get_unchecked((s as isize - d) as usize) } != code
+                    && self.run_len(s, d, code) >= 5
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Exact `(my_caps, op_caps, my_threats)` counts at empty cell `ci` for `me`
@@ -1672,6 +1746,10 @@ mod tests {
     /// Recompute everything from scratch and compare with incremental state.
     fn check_consistency(b: &Board) {
         let mut fresh = Board::new(b.rules);
+        if b.eval_dirty {
+            fresh.eval_dirty = true;
+            fresh.recompute_pat_r();
+        }
         // replay stones directly
         for p in all_positions() {
             let c = b.at(p);
@@ -1680,7 +1758,9 @@ mod tests {
             }
         }
         assert_eq!(fresh.keys[..], b.keys[..]);
-        assert_eq!(fresh.eval_sum, b.eval_sum);
+        if !b.eval_dirty {
+            assert_eq!(fresh.eval_sum, b.eval_sum);
+        }
         assert_eq!(fresh.p4count, b.p4count);
         assert_eq!(fresh.cand_set.0, b.cand_set.0);
         for pl in 0..2 {
@@ -1791,41 +1871,55 @@ mod tests {
 
     #[test]
     fn random_consistency() {
-        let mut b = Board::new(Rules::SUBJECT);
-        let mut r: u64 = 12345;
-        let mut captures_seen = 0;
-        let mut fives_checked = 0;
-        for step in 0..5000 {
-            r ^= r << 13;
-            r ^= r >> 7;
-            r ^= r << 17;
-            let p = pos(4 + (r % 11) as usize, 4 + ((r >> 8) % 11) as usize);
-            if b.is_legal(p, b.side) {
-                let side = b.side;
-                let was_five = b.pending == 0 && b.p4[side as usize][p as usize] == P4_FIVE;
-                let pred_win = if was_five { Some(b.is_winning_five(p, side)) } else { None };
-                let caps_before = b.captures;
-                let st = b.make(p);
-                if b.captures != caps_before {
-                    captures_seen += 1;
+        for nn_mode in [false, true] {
+            let mut b = Board::new(Rules::SUBJECT);
+            if nn_mode {
+                b.set_nn(true);
+            }
+            let mut r: u64 = 12345;
+            let mut captures_seen = 0;
+            let mut fives_checked = 0;
+            for step in 0..5000 {
+                r ^= r << 13;
+                r ^= r >> 7;
+                r ^= r << 17;
+                let p = pos(4 + (r % 11) as usize, 4 + ((r >> 8) % 11) as usize);
+                if b.is_legal(p, b.side) {
+                    let side = b.side;
+                    let was_five = b.pending == 0 && b.p4[side as usize][p as usize] == P4_FIVE;
+                    let pred_win = if was_five { Some(b.is_winning_five(p, side)) } else { None };
+                    let caps_before = b.captures;
+                    let st = b.make(p);
+                    if b.captures != caps_before {
+                        captures_seen += 1;
+                    }
+                    if let Some(pw) = pred_win {
+                        assert_eq!(pw, matches!(st, Status::Win(w, _) if w == side));
+                        fives_checked += 1;
+                    }
+                    if !matches!(st, Status::Ongoing) {
+                        b.unmake();
+                    }
                 }
-                if let Some(pw) = pred_win {
-                    assert_eq!(pw, matches!(st, Status::Win(w, _) if w == side));
-                    fives_checked += 1;
-                }
-                if !matches!(st, Status::Ongoing) {
+                if r % 4 == 0 && b.ply() > 0 {
                     b.unmake();
                 }
+                if step % 250 == 0 {
+                    check_consistency(&b);
+                }
             }
-            if r % 4 == 0 && b.ply() > 0 {
+            check_consistency(&b);
+            assert!(captures_seen > 10 && fives_checked > 0);
+            if nn_mode {
+                let mut hand = b.clone();
+                hand.set_nn(false);
+                check_consistency(&hand);
+            }
+            while b.ply() > 0 {
                 b.unmake();
             }
-            if step % 250 == 0 {
-                check_consistency(&b);
-            }
+            check_consistency(&b);
         }
-        check_consistency(&b);
-        assert!(captures_seen > 10 && fives_checked > 0);
     }
 
     #[test]
