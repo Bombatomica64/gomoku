@@ -176,11 +176,6 @@ fn aligned_f32s(src: &[f32]) -> Vec<F32x16> {
 pub struct Net {
     /// ROWS rows of D, fixed point: the own-view table, then the opponent-view table.
     e: Vec<Line>,
-    /// `view[c][key]`: view of a line key by the player with stone code `c + 1`.
-    view: &'static [Vec<u16>; 2],
-    /// Packed `(view[0][key] as u32) | ((view[1][key] as u32) << 16)`: one 32-bit load
-    /// yields both players' views for a line key, halving cache-line traffic.
-    view_packed: &'static [u32],
     cell_bias: Lanes,
     /// No partial sum of a cell vector can leave the i16 range (checked when
     /// loading), so the rows are added in i16 lanes; otherwise in i32 lanes,
@@ -320,40 +315,52 @@ pub fn net() -> Option<&'static Net> {
 /// the wall -> `2 * (2^k - 1) + 2 * bits + (wall as u32)` (0..29); not blocked
 /// within 4 cells -> `30 + bits` (30..45). `bits` has bit i set when the i-th
 /// cell walked holds an own stone.
-fn side_view(key: u32, own: u32, slots: [u32; 4]) -> u32 {
+const fn side_view(key: u32, own: u32, slots: [u32; 4]) -> u32 {
     let mut bits = 0;
-    for (k, &sl) in slots.iter().enumerate() {
+    let mut k = 0;
+    while k < 4 {
+        let sl = slots[k];
         let v = (key >> (2 * sl)) & 3;
         if v == own {
             bits |= 1 << k;
         } else if v != 0 {
             return 2 * ((1 << k) - 1) + 2 * bits + (v == 3) as u32;
         }
+        k += 1;
     }
     30 + bits
 }
 
-/// View of a whole line key (left side x 46 + right side) for each colour.
-fn view_tables() -> &'static [Vec<u16>; 2] {
-    static T: OnceLock<[Vec<u16>; 2]> = OnceLock::new();
-    T.get_or_init(|| {
-        let make = |own: u32| {
-            (0..65536u32)
-                .map(|k| (side_view(k, own, [3, 2, 1, 0]) * SIDE as u32 + side_view(k, own, [4, 5, 6, 7])) as u16)
-                .collect()
-        };
-        [make(1), make(2)]
-    })
-}
+/// Packed view lookup split by low/high byte of the 16-bit line key:
+/// `VIEW_LO[k & 0xFF] + VIEW_HI[k >> 8]` gives `(view[0][k] as u32) | ((view[1][k] as u32) << 16)`
+/// with zero carry (max 2115 < 65536). Total size 2 KB (L1-resident) instead of 256 KB.
+const VIEW_LO: [u32; 256] = {
+    let mut a = [0u32; 256];
+    let mut lo = 0u32;
+    while lo < 256 {
+        let v0 = side_view(lo, 1, [3, 2, 1, 0]) * SIDE as u32;
+        let v1 = side_view(lo, 2, [3, 2, 1, 0]) * SIDE as u32;
+        a[lo as usize] = v0 | (v1 << 16);
+        lo += 1;
+    }
+    a
+};
 
-fn view_packed_table() -> &'static [u32] {
-    static P: OnceLock<Vec<u32>> = OnceLock::new();
-    P.get_or_init(|| {
-        let vt = view_tables();
-        (0..65536)
-            .map(|k| (vt[0][k] as u32) | ((vt[1][k] as u32) << 16))
-            .collect()
-    })
+const VIEW_HI: [u32; 256] = {
+    let mut a = [0u32; 256];
+    let mut hi = 0u32;
+    while hi < 256 {
+        let v0 = side_view(hi, 1, [0, 1, 2, 3]);
+        let v1 = side_view(hi, 2, [0, 1, 2, 3]);
+        a[hi as usize] = v0 | (v1 << 16);
+        hi += 1;
+    }
+    a
+};
+
+#[inline(always)]
+unsafe fn view_pack(k: u16) -> u32 {
+    *VIEW_LO.get_unchecked((k & 0xFF) as usize) + *VIEW_HI.get_unchecked((k >> 8) as usize)
 }
 
 /// Install a network directly (tests, tools). Returns false if one was
@@ -461,8 +468,6 @@ impl Net {
         let w2_al = aligned_f32s(&w2);
         let mut net = Net {
             e,
-            view: view_tables(),
-            view_packed: view_packed_table(),
             cell_bias,
             narrow: false,
             h,
@@ -524,7 +529,8 @@ impl Net {
             c if c as usize == who + 1 => 1,
             _ => 2,
         };
-        t * VIEW_ROWS + rel * SIDE * SIDE + self.view[who][key as usize] as usize
+        let v = (unsafe { view_pack(key) } >> (who * 16)) & 0xFFFF;
+        t * VIEW_ROWS + rel * SIDE * SIDE + v as usize
     }
 
     /// Pre-activation vector of a cell from its content and 4 line keys.
@@ -679,14 +685,20 @@ impl Net {
             _mm512_storeu_ps(reg_out[7].as_mut_ptr(), _mm512_min_ps(_mm512_max_ps(y7, vzero), vone));
         }
 
-        // Type 2: centre region (4).
+        // Type 2: centre region (4), 4-way unrolled to hide FMA latency.
         {
-            let mut y4 = _mm512_load_ps(rb_ptr.add(2 * K));
             let wbase = rw_ptr.add(2 * D * K);
-            for i in 0..D {
-                let w = _mm512_load_ps(wbase.add(i * K));
-                y4 = _mm512_fmadd_ps(w, _mm512_set1_ps(*rf[4].get_unchecked(i)), y4);
+            let mut y4a = _mm512_load_ps(rb_ptr.add(2 * K));
+            let mut y4b = vzero;
+            let mut y4c = vzero;
+            let mut y4d = vzero;
+            for i in (0..D).step_by(4) {
+                y4a = _mm512_fmadd_ps(_mm512_load_ps(wbase.add(i * K)), _mm512_set1_ps(*rf[4].get_unchecked(i)), y4a);
+                y4b = _mm512_fmadd_ps(_mm512_load_ps(wbase.add((i + 1) * K)), _mm512_set1_ps(*rf[4].get_unchecked(i + 1)), y4b);
+                y4c = _mm512_fmadd_ps(_mm512_load_ps(wbase.add((i + 2) * K)), _mm512_set1_ps(*rf[4].get_unchecked(i + 2)), y4c);
+                y4d = _mm512_fmadd_ps(_mm512_load_ps(wbase.add((i + 3) * K)), _mm512_set1_ps(*rf[4].get_unchecked(i + 3)), y4d);
             }
+            let y4 = _mm512_add_ps(_mm512_add_ps(y4a, y4b), _mm512_add_ps(y4c, y4d));
             _mm512_storeu_ps(reg_out[4].as_mut_ptr(), _mm512_min_ps(_mm512_max_ps(y4, vzero), vone));
         }
 
@@ -1362,7 +1374,6 @@ impl Acc {
         let pre = &mut self.pre[p];
         let last_center = &mut self.last_center[p];
         let last_keys = &mut self.last_keys[p];
-        let vp_ptr = net.view_packed.as_ptr();
         let sh0 = (p * 16) as u32;
         let sh1 = ((1 - p) * 16) as u32;
         let e_ptr = net.e.as_ptr();
@@ -1389,10 +1400,10 @@ impl Acc {
             let cur_k = *keys.get_unchecked(s);
             let base0 = *base0_lut.get_unchecked(center as usize);
             let base1 = *base1_lut.get_unchecked(center as usize);
-            let p0 = *vp_ptr.add(cur_k[0] as usize);
-            let p1 = *vp_ptr.add(cur_k[1] as usize);
-            let p2 = *vp_ptr.add(cur_k[2] as usize);
-            let p3 = *vp_ptr.add(cur_k[3] as usize);
+            let p0 = view_pack(cur_k[0]);
+            let p1 = view_pack(cur_k[1]);
+            let p2 = view_pack(cur_k[2]);
+            let p3 = view_pack(cur_k[3]);
             let s01 = _mm512_add_epi16(
                 _mm512_load_si512(e_ptr.add(base0 + ((p0 >> sh0) & 0xFFFF) as usize) as *const __m512i),
                 _mm512_load_si512(e_ptr.add(base1 + ((p0 >> sh1) & 0xFFFF) as usize) as *const __m512i),
@@ -1448,8 +1459,9 @@ impl Acc {
                 *last_keys.get_unchecked_mut(cu).get_unchecked_mut(d) = ck;
                 if !(seen_p && seen_op) {
                     crate::stat!(crate::stats::DIRTY, 1);
-                    let cpack = *vp_ptr.add(ck as usize);
-                    let opack = *vp_ptr.add(ok as usize);
+                    let base_lo = *VIEW_LO.get_unchecked((ck & 0xFF) as usize);
+                    let cpack = base_lo + *VIEW_HI.get_unchecked((ck >> 8) as usize);
+                    let opack = base_lo + *VIEW_HI.get_unchecked((ok >> 8) as usize);
                     let pre_ptr = pre.as_mut_ptr().add(cu) as *mut __m512i;
                     let old_pre = _mm512_load_si512(pre_ptr);
                     let old_g = _mm512_min_epi16(_mm512_max_epi16(old_pre, zero), qv);
@@ -1497,8 +1509,9 @@ impl Acc {
                 *last_keys.get_unchecked_mut(cu).get_unchecked_mut(d) = ck;
                 if !(seen_p && seen_op) {
                     crate::stat!(crate::stats::DIRTY, 1);
-                    let cpack = *vp_ptr.add(ck as usize);
-                    let opack = *vp_ptr.add(ok as usize);
+                    let base_hi = *VIEW_HI.get_unchecked((ck >> 8) as usize);
+                    let cpack = *VIEW_LO.get_unchecked((ck & 0xFF) as usize) + base_hi;
+                    let opack = *VIEW_LO.get_unchecked((ok & 0xFF) as usize) + base_hi;
                     let pre_ptr = pre.as_mut_ptr().add(cu) as *mut __m512i;
                     let old_pre = _mm512_load_si512(pre_ptr);
                     let old_g = _mm512_min_epi16(_mm512_max_epi16(old_pre, zero), qv);
@@ -1593,7 +1606,6 @@ impl Acc {
         regions: &mut [Line; 9],
     ) {
         use std::arch::x86_64::*;
-        let vp_ptr = net.view_packed.as_ptr();
         let sh0 = (p * 16) as u32;
         let sh1 = ((1 - p) * 16) as u32;
         let e_ptr = net.e.as_ptr();
@@ -1622,8 +1634,8 @@ impl Acc {
             while dk != 0 {
                 let d = (dk.trailing_zeros() >> 4) as usize;
                 dk &= !(0xFFFFu64 << (d << 4));
-                let cpack = *vp_ptr.add(cur_k[d] as usize);
-                let opack = *vp_ptr.add(old_k[d] as usize);
+                let cpack = view_pack(cur_k[d]);
+                let opack = view_pack(old_k[d]);
                 let nv0 = ((cpack >> sh0) & 0xFFFF) as usize;
                 let ov0 = ((opack >> sh0) & 0xFFFF) as usize;
                 if nv0 != ov0 {
@@ -1652,10 +1664,10 @@ impl Acc {
             _mm512_store_si512(rp, _mm512_add_epi16(_mm512_load_si512(rp), _mm512_sub_epi16(clipped, old_g)));
         } else {
             let bias = _mm512_loadu_si512(net.cell_bias.as_ptr() as *const __m512i);
-            let p0 = *vp_ptr.add(cur_k[0] as usize);
-            let p1 = *vp_ptr.add(cur_k[1] as usize);
-            let p2 = *vp_ptr.add(cur_k[2] as usize);
-            let p3 = *vp_ptr.add(cur_k[3] as usize);
+            let p0 = view_pack(cur_k[0]);
+            let p1 = view_pack(cur_k[1]);
+            let p2 = view_pack(cur_k[2]);
+            let p3 = view_pack(cur_k[3]);
             let s01 = _mm512_add_epi16(
                 _mm512_load_si512(e_ptr.add(base0 + ((p0 >> sh0) & 0xFFFF) as usize) as *const __m512i),
                 _mm512_load_si512(e_ptr.add(base1 + ((p0 >> sh1) & 0xFFFF) as usize) as *const __m512i),
@@ -1698,7 +1710,6 @@ impl Acc {
     ) {
         use std::arch::x86_64::*;
         let pre = &self.pre[p];
-        let vp_ptr = net.view_packed.as_ptr();
         let sh0 = (p * 16) as u32;
         let sh1 = ((1 - p) * 16) as u32;
         let e_ptr = net.e.as_ptr();
@@ -1725,10 +1736,10 @@ impl Acc {
             let cur_k = *keys.get_unchecked(s);
             let base0 = *base0_lut.get_unchecked(center);
             let base1 = *base1_lut.get_unchecked(center);
-            let p0 = *vp_ptr.add(cur_k[0] as usize);
-            let p1 = *vp_ptr.add(cur_k[1] as usize);
-            let p2 = *vp_ptr.add(cur_k[2] as usize);
-            let p3 = *vp_ptr.add(cur_k[3] as usize);
+            let p0 = view_pack(cur_k[0]);
+            let p1 = view_pack(cur_k[1]);
+            let p2 = view_pack(cur_k[2]);
+            let p3 = view_pack(cur_k[3]);
             let s01 = _mm512_add_epi16(
                 _mm512_load_si512(e_ptr.add(base0 + ((p0 >> sh0) & 0xFFFF) as usize) as *const __m512i),
                 _mm512_load_si512(e_ptr.add(base1 + ((p0 >> sh1) & 0xFFFF) as usize) as *const __m512i),
@@ -1783,8 +1794,9 @@ impl Acc {
                     let ok = ck ^ (diff << (2 * (k + 3)));
                     debug_assert_eq!(*self.last_center[p].get_unchecked(cu), center);
                     debug_assert_eq!(*self.last_keys[p].get_unchecked(cu).get_unchecked(d), ok);
-                    let cpack = *vp_ptr.add(ck as usize);
-                    let opack = *vp_ptr.add(ok as usize);
+                    let base_lo = *VIEW_LO.get_unchecked((ck & 0xFF) as usize);
+                    let cpack = base_lo + *VIEW_HI.get_unchecked((ck >> 8) as usize);
+                    let opack = base_lo + *VIEW_HI.get_unchecked((ok >> 8) as usize);
                     let old_pre = _mm512_load_si512(pre.as_ptr().add(cu) as *const __m512i);
                     let old_g = _mm512_min_epi16(_mm512_max_epi16(old_pre, zero), qv);
                     let mut v = old_pre;
@@ -1834,8 +1846,9 @@ impl Acc {
                     let ok = ck ^ (diff << (2 * (4 - k)));
                     debug_assert_eq!(*self.last_center[p].get_unchecked(cu), center);
                     debug_assert_eq!(*self.last_keys[p].get_unchecked(cu).get_unchecked(d), ok);
-                    let cpack = *vp_ptr.add(ck as usize);
-                    let opack = *vp_ptr.add(ok as usize);
+                    let base_hi = *VIEW_HI.get_unchecked((ck >> 8) as usize);
+                    let cpack = *VIEW_LO.get_unchecked((ck & 0xFF) as usize) + base_hi;
+                    let opack = *VIEW_LO.get_unchecked((ok & 0xFF) as usize) + base_hi;
                     let old_pre = _mm512_load_si512(pre.as_ptr().add(cu) as *const __m512i);
                     let old_g = _mm512_min_epi16(_mm512_max_epi16(old_pre, zero), qv);
                     let mut v = old_pre;
@@ -1880,7 +1893,6 @@ impl Acc {
     ) {
         use std::arch::x86_64::*;
         let pre = &self.pre[p];
-        let vp_ptr = net.view_packed.as_ptr();
         let sh0 = (p * 16) as u32;
         let sh1 = ((1 - p) * 16) as u32;
         let e_ptr = net.e.as_ptr();
@@ -1908,7 +1920,7 @@ impl Acc {
             let base1 = *base1_lut.get_unchecked(center);
             let (mut v0, mut v1) = (b0, b1);
             for d in 0..4 {
-                let pack = *vp_ptr.add(cur_k[d] as usize);
+                let pack = view_pack(cur_k[d]);
                 let p0 = e_ptr.add(base0 + ((pack >> sh0) & 0xFFFF) as usize) as *const __m256i;
                 let p1 = e_ptr.add(base1 + ((pack >> sh1) & 0xFFFF) as usize) as *const __m256i;
                 v0 = _mm256_add_epi16(v0, _mm256_add_epi16(_mm256_load_si256(p0), _mm256_load_si256(p1)));
@@ -1944,8 +1956,8 @@ impl Acc {
                     }
                     let ck = *keys.get_unchecked(cu).get_unchecked(d);
                     let ok = ck ^ (diff << (base_sh + dir_sign * k));
-                    let cpack = *vp_ptr.add(ck as usize);
-                    let opack = *vp_ptr.add(ok as usize);
+                    let cpack = view_pack(ck);
+                    let opack = view_pack(ok);
                     let pp = pre.as_ptr().add(cu) as *const __m256i;
                     let op0 = _mm256_load_si256(pp);
                     let op1 = _mm256_load_si256(pp.add(1));
@@ -2029,7 +2041,6 @@ impl Acc {
         let pre = &mut self.pre[p];
         let last_center = &mut self.last_center[p];
         let last_keys = &mut self.last_keys[p];
-        let vp_ptr = net.view_packed.as_ptr();
         let sh0 = (p * 16) as u32;
         let sh1 = ((1 - p) * 16) as u32;
         let e_ptr = net.e.as_ptr();
@@ -2068,8 +2079,8 @@ impl Acc {
                     while dk != 0 {
                         let d = (dk.trailing_zeros() >> 4) as usize;
                         dk &= !(0xFFFFu64 << (d << 4));
-                        let cpack = *vp_ptr.add(cur_k[d] as usize);
-                        let opack = *vp_ptr.add(old_k[d] as usize);
+                        let cpack = view_pack(cur_k[d]);
+                        let opack = view_pack(old_k[d]);
                         let nv0 = ((cpack >> sh0) & 0xFFFF) as usize;
                         let ov0 = ((opack >> sh0) & 0xFFFF) as usize;
                         if nv0 != ov0 {
@@ -2110,10 +2121,10 @@ impl Acc {
                     let rel1 = if center == 0 { 0 } else if center == op_stone { 1 } else { 2 };
                     let base0 = rel0 * SIDE * SIDE;
                     let base1 = VIEW_ROWS + rel1 * SIDE * SIDE;
-                    let p0 = *vp_ptr.add(cur_k[0] as usize);
-                    let p1 = *vp_ptr.add(cur_k[1] as usize);
-                    let p2 = *vp_ptr.add(cur_k[2] as usize);
-                    let p3 = *vp_ptr.add(cur_k[3] as usize);
+                    let p0 = view_pack(cur_k[0]);
+                    let p1 = view_pack(cur_k[1]);
+                    let p2 = view_pack(cur_k[2]);
+                    let p3 = view_pack(cur_k[3]);
                     let s01 = _mm512_add_epi16(
                         _mm512_load_si512(e_ptr.add(base0 + ((p0 >> sh0) & 0xFFFF) as usize) as *const __m512i),
                         _mm512_load_si512(e_ptr.add(base1 + ((p0 >> sh1) & 0xFFFF) as usize) as *const __m512i),
@@ -2170,7 +2181,6 @@ impl Acc {
         let pre = &mut self.pre[p];
         let last_center = &mut self.last_center[p];
         let last_keys = &mut self.last_keys[p];
-        let vp_ptr = net.view_packed.as_ptr();
         let sh0 = (p * 16) as u32;
         let sh1 = ((1 - p) * 16) as u32;
         let e_ptr = net.e.as_ptr();
@@ -2209,8 +2219,8 @@ impl Acc {
                         let ck = cur_k[d];
                         let ok = old_k[d];
                         if ck != ok {
-                            let cpack = *vp_ptr.add(ck as usize);
-                            let opack = *vp_ptr.add(ok as usize);
+                            let cpack = view_pack(ck);
+                            let opack = view_pack(ok);
                             let nv0 = ((cpack >> sh0) & 0xFFFF) as usize;
                             let ov0 = ((opack >> sh0) & 0xFFFF) as usize;
                             if nv0 != ov0 {
@@ -2264,7 +2274,7 @@ impl Acc {
                     let mut v0 = b0;
                     let mut v1 = b1;
                     for d in 0..4 {
-                        let pack = *vp_ptr.add(cur_k[d] as usize);
+                        let pack = view_pack(cur_k[d]);
                         let p0 = e_ptr.add(base0 + ((pack >> sh0) & 0xFFFF) as usize) as *const __m256i;
                         let p1 = e_ptr.add(base1 + ((pack >> sh1) & 0xFFFF) as usize) as *const __m256i;
                         v0 = _mm256_add_epi16(v0, _mm256_add_epi16(_mm256_load_si256(p0), _mm256_load_si256(p1)));
