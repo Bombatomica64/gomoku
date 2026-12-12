@@ -1669,12 +1669,8 @@ impl Searcher {
             }
             for &c in &fives[..nf] {
                 if self.board.is_legal(c, me) {
-                    let st = self.board.make(c);
-                    self.board.unmake();
-                    if let Status::Win(w, _) = st {
-                        if w == me {
-                            return MATE - ply as i32 - 1;
-                        }
+                    if self.board.is_winning_five(c, me) {
+                        return MATE - ply as i32 - 1;
                     }
                     breakable_five = true;
                 }
