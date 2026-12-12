@@ -146,7 +146,7 @@ pub fn features(s: &Searcher) -> [f32; NF] {
             }
             for (p, sign) in [(me, 1.0), (op, -1.0)] {
                 for d in 0..4 {
-                    let pt = b.pat[p][c][d] as usize;
+                    let pt = b.pat_at(p, c, d) as usize;
                     if pt > 0 {
                         f[F_PAT + pt - 1] += sign;
                     }

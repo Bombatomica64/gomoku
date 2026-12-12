@@ -515,6 +515,21 @@ enum Gen {
 const ORD_ATT: [i32; NP4] = [0, 20, 30, 70, 90, 400, 650, 750, 450, 1200, 6000, 12000, 200000];
 const ORD_DEF: [i32; NP4] = [0, 10, 15, 40, 50, 300, 450, 500, 250, 700, 4000, 6000, 100000];
 const ORD_PAT: [i32; NPAT] = [0, 1, 2, 3, 6, 6, 14, 14, 30, 40];
+/// Precomputed `ORD_PAT[me] + ORD_PAT[op] / 2` indexed by `[me][packed_pat]` (where `packed = pat0 | (pat1 << 4)`).
+const ORD_PAT_PACKED: [[i32; 256]; 2] = {
+    let mut t = [[0i32; 256]; 2];
+    let mut p = 0usize;
+    while p < 256 {
+        let a = p & 0x0F;
+        let b = p >> 4;
+        if a < NPAT && b < NPAT {
+            t[0][p] = ORD_PAT[a] + ORD_PAT[b] / 2;
+            t[1][p] = ORD_PAT[b] + ORD_PAT[a] / 2;
+        }
+        p += 1;
+    }
+    t
+};
 
 /// Precomputed `ln(depth) * ln(idx + 1)` table for `lmr2`.
 fn lmr_log(depth: i32, idx: usize) -> f32 {
@@ -669,6 +684,7 @@ impl Searcher {
 
     /// Handcrafted evaluation (side to move).
     pub fn evaluate_hand(&mut self) -> i32 {
+        self.board.ensure_eval_sum();
         #[cfg(feature = "stats")]
         let t0 = Instant::now();
         let b = &self.board;
@@ -738,9 +754,12 @@ impl Searcher {
         let op = 1 - me;
         let ci = c as usize;
         let mut s = ORD_ATT[b.p4[me][ci] as usize] + ORD_DEF[b.p4[op][ci] as usize];
-        for d in 0..4 {
-            s += ORD_PAT[b.pat[me][ci][d] as usize] + ORD_PAT[b.pat[op][ci][d] as usize] / 2;
-        }
+        let pp = b.pat_packed[ci];
+        let ord_tab = &ORD_PAT_PACKED[me];
+        s += ord_tab[(pp & 0xFF) as usize]
+            + ord_tab[((pp >> 8) & 0xFF) as usize]
+            + ord_tab[((pp >> 16) & 0xFF) as usize]
+            + ord_tab[(pp >> 24) as usize];
         if b.rules.captures {
             let n = my_caps.iter().filter(|&&x| x == c).count() as i32;
             if n > 0 {

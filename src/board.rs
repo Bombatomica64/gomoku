@@ -174,6 +174,13 @@ struct Undo {
     ncap: u8,
     prev_pending: u8,
     prev_hash: u64,
+    old_pat_s: u32,
+    old_p4_s: [u8; 2],
+    old_val_s: [i32; 2],
+    old_eval_sum: [i32; 2],
+    pat_undo_len: u32,
+    p4_undo_len: u32,
+    val_undo_len: u32,
 }
 
 const ZOBRIST_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -218,8 +225,8 @@ pub struct Board {
     pub rules: Rules,
     pub cells: [u8; SIZE],
     keys: [[u16; 4]; SIZE],
-    /// pat[player][cell][dir]: pattern `player` makes on line `dir` by playing `cell`
-    pub pat: [[[u8; 4]; SIZE]; 2],
+    /// Packed line patterns per cell: 4 bytes in a u32 (`byte d = pat_black | (pat_white << 4)`).
+    pub pat_packed: [u32; SIZE],
     /// Combined pattern code for each player and empty cell.
     pub p4: [[u8; SIZE]; 2],
     /// Number of empty cells holding each P4 code, per player.
@@ -227,8 +234,13 @@ pub struct Board {
     val: [[i32; SIZE]; 2],
     /// Sum of per-cell values per player (positional potential).
     pub eval_sum: [i32; 2],
+    /// When true (learned NN active), `val` and `eval_sum` are not maintained
+    /// incrementally and are recomputed on demand if `ensure_eval_sum` is called.
+    eval_dirty: bool,
     /// Number of stones within Chebyshev distance 2 of each cell.
     pub near: [u8; SIZE],
+    /// Empty cells with `near[c] > 0` (candidate moves in Normal positions).
+    pub cand_set: Bitset,
     pub captures: [u8; 2],
     pub side: u8,
     pub hash: u64,
@@ -242,6 +254,9 @@ pub struct Board {
     /// Empty cells where the player would make five.
     pub five_set: [Bitset; 2],
     stack: Vec<Undo>,
+    pat_undo: Vec<(u16, u32)>,
+    p4_undo: Vec<(u16, u8, u8)>,
+    val_undo: Vec<(u16, u8, i32)>,
     weights: CellWeights,
     /// Learned-evaluation accumulators, when enabled (see `nn.rs`).
     pub nn: Option<crate::nn::NnState>,
@@ -258,12 +273,14 @@ impl Board {
             rules,
             cells: [WALL; SIZE],
             keys: [[0; 4]; SIZE],
-            pat: [[[0; 4]; SIZE]; 2],
+            pat_packed: [0; SIZE],
             p4: [[0; SIZE]; 2],
             p4count: [[0; NP4]; 2],
             val: [[0; SIZE]; 2],
             eval_sum: [0; 2],
+            eval_dirty: false,
             near: [0; SIZE],
+            cand_set: Bitset::default(),
             captures: [0; 2],
             side: BLACK,
             hash: 0,
@@ -273,6 +290,9 @@ impl Board {
             four_set: [Bitset::default(); 2],
             five_set: [Bitset::default(); 2],
             stack: Vec::with_capacity(512),
+            pat_undo: Vec::with_capacity(4096),
+            p4_undo: Vec::with_capacity(2048),
+            val_undo: Vec::with_capacity(2048),
             weights,
             nn: None,
         };
@@ -315,16 +335,60 @@ impl Board {
         self.set_nn_alt(on, false);
     }
 
+    /// Pattern of `player` (0 black, 1 white) at cell `c` in direction `d`.
+    #[inline(always)]
+    pub fn pat_at(&self, player: usize, c: usize, d: usize) -> u8 {
+        ((self.pat_packed[c] >> (d * 8 + player * 4)) & 0x0F) as u8
+    }
+
     /// Turn the learned evaluation on or off, selecting primary (`alt = false`)
     /// or alternate (`alt = true`, `GOMOKU_NN_ALT`).
     pub fn set_nn_alt(&mut self, on: bool, alt: bool) {
         self.nn = None;
         if !on {
+            if self.eval_dirty {
+                self.ensure_eval_sum();
+            }
             return;
         }
         if let Some(m) = crate::nn::model_by(alt) {
             self.nn = Some(m.new_state(&self.cells));
+            self.eval_dirty = true;
+        } else if self.eval_dirty {
+            self.ensure_eval_sum();
         }
+    }
+
+    /// Recompute `val` and `eval_sum` if they were skipped while `nn` was active.
+    #[inline]
+    pub fn ensure_eval_sum(&mut self) {
+        if !self.eval_dirty {
+            return;
+        }
+        self.recompute_eval_sum();
+    }
+
+    fn recompute_eval_sum(&mut self) {
+        self.eval_sum = [0; 2];
+        self.val = [[0; SIZE]; 2];
+        for p in all_positions() {
+            let c = p as usize;
+            if self.cells[c] == EMPTY {
+                let cp = self.pat_packed[c];
+                for pl in 0..2 {
+                    let v = (cp >> (pl * 4)) & 0x0F0F_0F0F;
+                    let code = self.p4[pl][c];
+                    let val = self.weights.p4[code as usize]
+                        + self.weights.pat[(v & 0xF) as usize]
+                        + self.weights.pat[((v >> 8) & 0xF) as usize]
+                        + self.weights.pat[((v >> 16) & 0xF) as usize]
+                        + self.weights.pat[(v >> 24) as usize];
+                    self.val[pl][c] = val;
+                    self.eval_sum[pl] += val;
+                }
+            }
+        }
+        self.eval_dirty = false;
     }
 
     /// Learned-evaluation pooled vector for perspective `p` (0 black, 1
@@ -367,6 +431,9 @@ impl Board {
             return;
         }
         self.weights = w;
+        if self.eval_dirty {
+            return;
+        }
         for p in all_positions() {
             if self.cells[p as usize] == EMPTY {
                 self.refresh_cell(p as usize);
@@ -375,33 +442,28 @@ impl Board {
     }
 
     #[inline(always)]
-    fn refresh_pat(&mut self, c: usize, d: usize) -> bool {
+    fn refresh_pat(&mut self, c: usize, d: usize) -> u8 {
         let t = tables();
         let k = self.keys[c][d] as usize;
-        let a = t.pattern[0][k];
-        let b = t.pattern[1][k];
-        let changed = self.pat[0][c][d] != a || self.pat[1][c][d] != b;
-        self.pat[0][c][d] = a;
-        self.pat[1][c][d] = b;
-        changed
+        let packed = unsafe { *t.pattern_packed.get_unchecked(k) };
+        let sh = (d * 8) as u32;
+        let cp = self.pat_packed[c];
+        let old = ((cp >> sh) & 0xFF) as u8;
+        self.pat_packed[c] = (cp & !(0xFFu32 << sh)) | ((packed as u32) << sh);
+        packed ^ old
     }
 
     #[inline(always)]
-    fn refresh_cell(&mut self, c: usize) {
-        let t = tables();
-        for p in 0..2 {
-            let pt = self.pat[p][c];
-            let code = t.combo[combo_index(pt)];
-            let v = self.weights.p4[code as usize]
-                + self.weights.pat[pt[0] as usize]
-                + self.weights.pat[pt[1] as usize]
-                + self.weights.pat[pt[2] as usize]
-                + self.weights.pat[pt[3] as usize];
-            let old = self.p4[p][c];
-            if old != code {
-                self.p4count[p][old as usize] -= 1;
-                self.p4count[p][code as usize] += 1;
-                self.p4[p][c] = code;
+    fn refresh_cell_player(&mut self, c: usize, p: usize, t: &Tables) {
+        let cp = self.pat_packed[c];
+        let sh = (p * 4) as u32;
+        let code = combo_fast_u32(t, cp, sh);
+        let old = self.p4[p][c];
+        if old != code {
+            self.p4count[p][old as usize] -= 1;
+            self.p4count[p][code as usize] += 1;
+            self.p4[p][c] = code;
+            if ((code | old) & P4_B4) != 0 {
                 if code >= P4_B4 {
                     self.four_set[p].set(c);
                 } else {
@@ -409,25 +471,198 @@ impl Board {
                 }
                 if code == P4_FIVE {
                     self.five_set[p].set(c);
-                } else {
+                } else if old == P4_FIVE {
                     self.five_set[p].clear(c);
                 }
             }
-            self.eval_sum[p] += v - self.val[p][c];
-            self.val[p][c] = v;
+        }
+        if !self.eval_dirty {
+            let v = (cp >> sh) & 0x0F0F_0F0F;
+            let val = self.weights.p4[code as usize]
+                + self.weights.pat[(v & 0xF) as usize]
+                + self.weights.pat[((v >> 8) & 0xF) as usize]
+                + self.weights.pat[((v >> 16) & 0xF) as usize]
+                + self.weights.pat[(v >> 24) as usize];
+            self.eval_sum[p] += val - self.val[p][c];
+            self.val[p][c] = val;
         }
     }
 
+    #[inline(always)]
+    unsafe fn refresh_cell_player_logged<const TRACK_EVAL: bool>(
+        &mut self,
+        c: usize,
+        p: usize,
+        cell_pat: u32,
+        t: &Tables,
+        p4_ptr: &mut *mut (u16, u8, u8),
+    ) {
+        let sh = (p * 4) as u32;
+        let code = combo_fast_u32(t, cell_pat, sh);
+        let old = *self.p4[p].get_unchecked(c);
+        if old != code {
+            (*p4_ptr).write((c as u16, p as u8, old));
+            *p4_ptr = (*p4_ptr).add(1);
+            *self.p4count[p].get_unchecked_mut(old as usize) -= 1;
+            *self.p4count[p].get_unchecked_mut(code as usize) += 1;
+            *self.p4[p].get_unchecked_mut(c) = code;
+            if ((code | old) & P4_B4) != 0 {
+                if code >= P4_B4 {
+                    self.four_set[p].set(c);
+                } else {
+                    self.four_set[p].clear(c);
+                }
+                if code == P4_FIVE {
+                    self.five_set[p].set(c);
+                } else if old == P4_FIVE {
+                    self.five_set[p].clear(c);
+                }
+            }
+        }
+        if TRACK_EVAL {
+            let v = (cell_pat >> sh) & 0x0F0F_0F0F;
+            let val = self.weights.p4[code as usize]
+                + self.weights.pat[(v & 0xF) as usize]
+                + self.weights.pat[((v >> 8) & 0xF) as usize]
+                + self.weights.pat[((v >> 16) & 0xF) as usize]
+                + self.weights.pat[(v >> 24) as usize];
+            let old_v = self.val[p][c];
+            if val != old_v {
+                self.val_undo.push((c as u16, p as u8, old_v));
+                self.eval_sum[p] += val - old_v;
+                self.val[p][c] = val;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn refresh_cell(&mut self, c: usize) {
+        let t = tables();
+        self.refresh_cell_player(c, 0, t);
+        self.refresh_cell_player(c, 1, t);
+    }
+
+    #[inline(always)]
     fn clear_cell(&mut self, c: usize) {
         for p in 0..2 {
             let old = self.p4[p][c];
             self.p4count[p][old as usize] -= 1;
             self.p4[p][c] = 0;
-            self.four_set[p].clear(c);
-            self.five_set[p].clear(c);
-            self.eval_sum[p] -= self.val[p][c];
-            self.val[p][c] = 0;
-            self.pat[p][c] = [0; 4];
+            if old >= P4_B4 {
+                self.four_set[p].clear(c);
+                if old == P4_FIVE {
+                    self.five_set[p].clear(c);
+                }
+            }
+            if !self.eval_dirty {
+                self.eval_sum[p] -= self.val[p][c];
+                self.val[p][c] = 0;
+            }
+        }
+        self.pat_packed[c] = 0;
+        self.cand_set.clear(c);
+    }
+
+    /// Fast logged placement of a stone `code` (`!= EMPTY`) onto an `EMPTY` cell `s`.
+    /// Records every neighbor `pat`/`p4` change so `unmake` can restore without table lookups.
+    fn place_stone_logged<const TRACK_EVAL: bool>(&mut self, s: usize, code: u8, nn_ply: u16) {
+        let z = zobrist();
+        self.hash ^= z.stone[(code - 1) as usize][s];
+        self.clear_cell(s);
+        self.stones += 1;
+        self.cells[s] = code;
+        self.stone_set[(code - 1) as usize].set(s);
+        match self.nn.as_mut() {
+            Some(crate::nn::NnState::Line(acc)) => acc.stone(s, EMPTY, code),
+            Some(crate::nn::NnState::Mix(acc)) => acc.stone(s, EMPTY, code, nn_ply),
+            None => {}
+        }
+
+        let diff = code as u16;
+        let t = tables();
+        let pat_tab = t.pattern_packed.as_ptr();
+        let mut empties = [(0u16, 0u8, 0u16); 32];
+        let mut ne = 0usize;
+
+        let si = s as isize;
+        self.pat_undo.reserve(32);
+        self.p4_undo.reserve(64);
+        unsafe {
+            for d in 0..4usize {
+                let off = *DIR.get_unchecked(d);
+                let mut c = si;
+                for k in 1..=4isize {
+                    c -= off;
+                    let cu = c as usize;
+                    let content = *self.cells.get_unchecked(cu);
+                    if content == WALL {
+                        break;
+                    }
+                    let kp = self.keys.get_unchecked_mut(cu).get_unchecked_mut(d);
+                    let nk = *kp ^ (diff << (2 * (k + 3)));
+                    *kp = nk;
+                    if content == EMPTY {
+                        *empties.get_unchecked_mut(ne) = (cu as u16, d as u8, nk);
+                        ne += 1;
+                    }
+                }
+                let mut c = si;
+                for k in 1..=4isize {
+                    c += off;
+                    let cu = c as usize;
+                    let content = *self.cells.get_unchecked(cu);
+                    if content == WALL {
+                        break;
+                    }
+                    let kp = self.keys.get_unchecked_mut(cu).get_unchecked_mut(d);
+                    let nk = *kp ^ (diff << (2 * (4 - k)));
+                    *kp = nk;
+                    if content == EMPTY {
+                        *empties.get_unchecked_mut(ne) = (cu as u16, d as u8, nk);
+                        ne += 1;
+                    }
+                }
+            }
+            let pat_base = self.pat_undo.as_mut_ptr();
+            let mut pat_ptr = pat_base.add(self.pat_undo.len());
+            let p4_base = self.p4_undo.as_mut_ptr();
+            let mut p4_ptr = p4_base.add(self.p4_undo.len());
+            for i in 0..ne {
+                let (c, d, nk) = *empties.get_unchecked(i);
+                let cu = c as usize;
+                let sh = (d as u32) << 3;
+                let packed = *pat_tab.add(nk as usize);
+                let old_cp = *self.pat_packed.get_unchecked(cu);
+                let old_packed = ((old_cp >> sh) & 0xFF) as u8;
+                if packed != old_packed {
+                    pat_ptr.write((c, old_cp));
+                    pat_ptr = pat_ptr.add(1);
+                    let new_cp = (old_cp & !(0xFFu32 << sh)) | ((packed as u32) << sh);
+                    *self.pat_packed.get_unchecked_mut(cu) = new_cp;
+                    let dp = packed ^ old_packed;
+                    if dp & 0x0F != 0 {
+                        self.refresh_cell_player_logged::<TRACK_EVAL>(cu, 0, new_cp, t, &mut p4_ptr);
+                    }
+                    if dp & 0xF0 != 0 {
+                        self.refresh_cell_player_logged::<TRACK_EVAL>(cu, 1, new_cp, t, &mut p4_ptr);
+                    }
+                }
+            }
+            self.pat_undo.set_len(pat_ptr.offset_from(pat_base) as usize);
+            self.p4_undo.set_len(p4_ptr.offset_from(p4_base) as usize);
+            // Update near counts and cand_set in the 5x5 Chebyshev-2 box around `s`.
+            let mut row = si - 2 * W as isize - 2;
+            for _ in 0..5 {
+                for dx in 0..5isize {
+                    let cu = (row + dx) as usize;
+                    let n = *self.near.get_unchecked(cu);
+                    *self.near.get_unchecked_mut(cu) = n + 1;
+                    if n == 0 && *self.cells.get_unchecked(cu) == EMPTY {
+                        self.cand_set.set(cu);
+                    }
+                }
+                row += W as isize;
+            }
         }
     }
 
@@ -462,17 +697,45 @@ impl Board {
             Some(crate::nn::NnState::Mix(acc)) => acc.stone(s, old, code, nn_ply),
             None => {}
         }
+        let t = tables();
+        let si = s as isize;
         for d in 0..4 {
             let off = DIR[d];
+            let mut c = si;
             for k in 1..=4isize {
-                for (c, sl) in [((s as isize - k * off) as usize, slot(k)), ((s as isize + k * off) as usize, slot(-k))] {
-                    self.keys[c][d] ^= diff << (2 * sl);
-                    let content = self.cells[c];
-                    if content == WALL {
-                        continue;
+                c -= off;
+                let cu = c as usize;
+                let content = self.cells[cu];
+                if content == WALL {
+                    break;
+                }
+                self.keys[cu][d] ^= diff << (2 * slot(k));
+                if content == EMPTY {
+                    let dp = self.refresh_pat(cu, d);
+                    if dp & 0x0F != 0 {
+                        self.refresh_cell_player(cu, 0, t);
                     }
-                    if content == EMPTY && self.refresh_pat(c, d) {
-                        self.refresh_cell(c);
+                    if dp & 0xF0 != 0 {
+                        self.refresh_cell_player(cu, 1, t);
+                    }
+                }
+            }
+            let mut c = si;
+            for k in 1..=4isize {
+                c += off;
+                let cu = c as usize;
+                let content = self.cells[cu];
+                if content == WALL {
+                    break;
+                }
+                self.keys[cu][d] ^= diff << (2 * slot(-k));
+                if content == EMPTY {
+                    let dp = self.refresh_pat(cu, d);
+                    if dp & 0x0F != 0 {
+                        self.refresh_cell_player(cu, 0, t);
+                    }
+                    if dp & 0xF0 != 0 {
+                        self.refresh_cell_player(cu, 1, t);
                     }
                 }
             }
@@ -487,11 +750,33 @@ impl Board {
             self.refresh_cell(s);
         }
         if (old == EMPTY) != (code == EMPTY) {
-            let delta: i8 = if code == EMPTY { -1 } else { 1 };
-            for dy in -2isize..=2 {
-                for dx in -2isize..=2 {
-                    let c = (s as isize + dy * W as isize + dx) as usize;
-                    self.near[c] = (self.near[c] as i8 + delta) as u8;
+            let mut row = si - 2 * W as isize - 2;
+            if code == EMPTY {
+                for _ in 0..5 {
+                    for dx in 0..5isize {
+                        let cu = (row + dx) as usize;
+                        let n = self.near[cu] - 1;
+                        self.near[cu] = n;
+                        if n == 0 {
+                            self.cand_set.clear(cu);
+                        }
+                    }
+                    row += W as isize;
+                }
+                if self.near[s] > 0 {
+                    self.cand_set.set(s);
+                }
+            } else {
+                for _ in 0..5 {
+                    for dx in 0..5isize {
+                        let cu = (row + dx) as usize;
+                        let n = self.near[cu];
+                        self.near[cu] = n + 1;
+                        if n == 0 && self.cells[cu] == EMPTY {
+                            self.cand_set.set(cu);
+                        }
+                    }
+                    row += W as isize;
                 }
             }
         }
@@ -535,6 +820,7 @@ impl Board {
     #[inline]
     pub fn is_double_three(&self, s: Pos, player: u8) -> bool {
         self.rules.no_double_three
+            && self.p4[player as usize][s as usize] >= P4_F3X2
             && self.free_three_count(s, player) >= 2
             && !self.captures_at(s, player)
     }
@@ -670,10 +956,29 @@ impl Board {
         let q = 1 - p;
         let me = stone(p);
         let op = stone(q);
-        let mut u = Undo { pos: s, caps: [0; 16], ncap: 0, prev_pending: self.pending, prev_hash: self.hash };
+        let su = s as usize;
+        let makes_five_fast = self.p4[p as usize][su] == P4_FIVE;
+        let mut u = Undo {
+            pos: s,
+            caps: [0; 16],
+            ncap: 0,
+            prev_pending: self.pending,
+            prev_hash: self.hash,
+            old_pat_s: self.pat_packed[su],
+            old_p4_s: [self.p4[0][su], self.p4[1][su]],
+            old_val_s: [self.val[0][su], self.val[1][su]],
+            old_eval_sum: self.eval_sum,
+            pat_undo_len: self.pat_undo.len() as u32,
+            p4_undo_len: self.p4_undo.len() as u32,
+            val_undo_len: self.val_undo.len() as u32,
+        };
         let z = zobrist();
         let nn_ply = self.stack.len() as u16 + 1;
-        self.set_cell(s as usize, me, nn_ply);
+        if self.eval_dirty {
+            self.place_stone_logged::<false>(su, me, nn_ply);
+        } else {
+            self.place_stone_logged::<true>(su, me, nn_ply);
+        }
         if self.rules.captures {
             let si = s as isize;
             for &d in &RAYS {
@@ -695,14 +1000,15 @@ impl Board {
         self.hash ^= z.side;
         self.stack.push(u);
 
-        let status = self.status_after(s, p);
+        let status = self.status_after(s, p, makes_five_fast);
         if self.pending != u.prev_pending {
             self.hash ^= z.pending[u.prev_pending as usize] ^ z.pending[self.pending as usize];
         }
         status
     }
 
-    fn status_after(&mut self, s: Pos, p: u8) -> Status {
+    #[inline]
+    fn status_after(&mut self, s: Pos, p: u8, makes_five_fast: bool) -> Status {
         let q = 1 - p;
         if self.rules.captures && self.captures[p as usize] >= 5 {
             return Status::Win(p, WinKind::Capture);
@@ -713,7 +1019,9 @@ impl Board {
             }
             self.pending = 0;
         }
-        if self.makes_five(s as usize, stone(p)) {
+        debug_assert_eq!(makes_five_fast, self.makes_five(s as usize, stone(p)));
+        let _ = s;
+        if makes_five_fast {
             if self.rules.captures && self.five_breakable(p) {
                 self.pending = p + 1;
             } else {
@@ -729,8 +1037,116 @@ impl Board {
     pub fn unmake(&mut self) {
         let u = self.stack.pop().expect("unmake with empty stack");
         let p = 1 - self.side;
-        let op = stone(1 - p);
         let nn_ply = self.stack.len() as u16;
+        if u.ncap == 0 {
+            let s = u.pos as usize;
+            let me = stone(p);
+            self.cells[s] = EMPTY;
+            self.stone_set[p as usize].clear(s);
+            self.stones -= 1;
+            match self.nn.as_mut() {
+                Some(crate::nn::NnState::Line(acc)) => acc.stone(s, me, EMPTY),
+                Some(crate::nn::NnState::Mix(acc)) => acc.stone(s, me, EMPTY, nn_ply),
+                None => {}
+            }
+            let diff = me as u16;
+            let si = s as isize;
+            unsafe {
+                for d in 0..4usize {
+                    let off = *DIR.get_unchecked(d);
+                    let mut c = si;
+                    for k in 1..=4isize {
+                        c -= off;
+                        let cu = c as usize;
+                        if *self.cells.get_unchecked(cu) == WALL {
+                            break;
+                        }
+                        *self.keys.get_unchecked_mut(cu).get_unchecked_mut(d) ^= diff << (2 * (k + 3));
+                    }
+                    let mut c = si;
+                    for k in 1..=4isize {
+                        c += off;
+                        let cu = c as usize;
+                        if *self.cells.get_unchecked(cu) == WALL {
+                            break;
+                        }
+                        *self.keys.get_unchecked_mut(cu).get_unchecked_mut(d) ^= diff << (2 * (4 - k));
+                    }
+                }
+                let target_pat = u.pat_undo_len as usize;
+                while self.pat_undo.len() > target_pat {
+                    let (c, old_cp) = self.pat_undo.pop().unwrap_unchecked();
+                    *self.pat_packed.get_unchecked_mut(c as usize) = old_cp;
+                }
+                let target_p4 = u.p4_undo_len as usize;
+                while self.p4_undo.len() > target_p4 {
+                    let (c, pl, old_code) = self.p4_undo.pop().unwrap_unchecked();
+                    let cu = c as usize;
+                    let plu = pl as usize;
+                    let cur = *self.p4[plu].get_unchecked(cu);
+                    self.p4count[plu][cur as usize] -= 1;
+                    self.p4count[plu][old_code as usize] += 1;
+                    *self.p4[plu].get_unchecked_mut(cu) = old_code;
+                    if old_code >= P4_B4 {
+                        self.four_set[plu].set(cu);
+                    } else if cur >= P4_B4 {
+                        self.four_set[plu].clear(cu);
+                    }
+                    if old_code == P4_FIVE {
+                        self.five_set[plu].set(cu);
+                    } else if cur == P4_FIVE {
+                        self.five_set[plu].clear(cu);
+                    }
+                }
+                if !self.eval_dirty {
+                    let target_val = u.val_undo_len as usize;
+                    while self.val_undo.len() > target_val {
+                        let (c, pl, old_v) = self.val_undo.pop().unwrap_unchecked();
+                        *self.val[pl as usize].get_unchecked_mut(c as usize) = old_v;
+                    }
+                    self.val[0][s] = u.old_val_s[0];
+                    self.val[1][s] = u.old_val_s[1];
+                    self.eval_sum = u.old_eval_sum;
+                } else {
+                    self.val_undo.truncate(u.val_undo_len as usize);
+                }
+                self.pat_packed[s] = u.old_pat_s;
+                for plu in 0..2 {
+                    let old_code = u.old_p4_s[plu];
+                    self.p4[plu][s] = old_code;
+                    self.p4count[plu][old_code as usize] += 1;
+                    if old_code >= P4_B4 {
+                        self.four_set[plu].set(s);
+                        if old_code == P4_FIVE {
+                            self.five_set[plu].set(s);
+                        }
+                    }
+                }
+                let mut row = si - 2 * W as isize - 2;
+                for _ in 0..5 {
+                    for dx in 0..5isize {
+                        let cu = (row + dx) as usize;
+                        let n = *self.near.get_unchecked(cu) - 1;
+                        *self.near.get_unchecked_mut(cu) = n;
+                        if n == 0 {
+                            self.cand_set.clear(cu);
+                        }
+                    }
+                    row += W as isize;
+                }
+                if *self.near.get_unchecked(s) > 0 {
+                    self.cand_set.set(s);
+                }
+            }
+            self.side = p;
+            self.pending = u.prev_pending;
+            self.hash = u.prev_hash;
+            return;
+        }
+        self.pat_undo.truncate(u.pat_undo_len as usize);
+        self.p4_undo.truncate(u.p4_undo_len as usize);
+        self.val_undo.truncate(u.val_undo_len as usize);
+        let op = stone(1 - p);
         for i in (0..u.ncap as usize).rev() {
             self.set_cell(u.caps[i] as usize, op, nn_ply);
         }
@@ -872,6 +1288,7 @@ mod tests {
         assert_eq!(fresh.keys[..], b.keys[..]);
         assert_eq!(fresh.eval_sum, b.eval_sum);
         assert_eq!(fresh.p4count, b.p4count);
+        assert_eq!(fresh.cand_set.0, b.cand_set.0);
         for pl in 0..2 {
             assert_eq!(fresh.stone_set[pl].0, b.stone_set[pl].0);
             assert_eq!(fresh.four_set[pl].0, b.four_set[pl].0);
@@ -880,6 +1297,8 @@ mod tests {
         for p in all_positions() {
             assert_eq!(fresh.near[p as usize], b.near[p as usize]);
             assert_eq!(fresh.p4[0][p as usize], b.p4[0][p as usize]);
+            assert_eq!(fresh.p4[1][p as usize], b.p4[1][p as usize]);
+            assert_eq!(fresh.pat_packed[p as usize], b.pat_packed[p as usize]);
         }
     }
 
