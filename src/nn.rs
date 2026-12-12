@@ -124,6 +124,9 @@ pub struct Net {
     w2: Vec<f32>,
     b2: f32,
     pub scale: f32,
+    avx512: bool,
+    avx2: bool,
+    fma: bool,
 }
 
 pub mod gmn7;
@@ -352,8 +355,32 @@ impl Net {
     #[allow(clippy::too_many_arguments)]
     fn new(e: Vec<i16>, cell_bias: Lanes, h: usize, w1t: Vec<f32>, b1: Vec<f32>, w2: Vec<f32>, b2: f32, scale: f32) -> Net {
         let e = e.chunks_exact(D).map(|r| Line(r.try_into().unwrap())).collect();
-        let mut net =
-            Net { e, view: view_tables(), cell_bias, narrow: false, h, k: 0, rw: Vec::new(), rb: Vec::new(), w1t, b1, w2, b2, scale };
+        #[cfg(target_arch = "x86_64")]
+        let (avx512, avx2, fma) = (
+            is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx512vl"),
+            is_x86_feature_detected!("avx2"),
+            is_x86_feature_detected!("fma"),
+        );
+        #[cfg(not(target_arch = "x86_64"))]
+        let (avx512, avx2, fma) = (false, false, false);
+        let mut net = Net {
+            e,
+            view: view_tables(),
+            cell_bias,
+            narrow: false,
+            h,
+            k: 0,
+            rw: Vec::new(),
+            rb: Vec::new(),
+            w1t,
+            b1,
+            w2,
+            b2,
+            scale,
+            avx512,
+            avx2,
+            fma,
+        };
         net.narrow = net.fits_i16();
         net
     }
@@ -443,15 +470,21 @@ impl Net {
 
     /// Logit for the side whose accumulator is `pool`, with `own`/`opp`
     /// captured pairs.
+    #[inline]
     pub fn head(&self, pool: &Pools, own: u8, opp: u8) -> f32 {
         #[cfg(target_arch = "x86_64")]
-        if self.k > 0 && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-            // SAFETY: the CPU supports AVX2 and FMA.
+        if self.k == 16 && self.h == 64 && self.avx512 {
+            // SAFETY: AVX-512F+BW+VL detected in Net::new.
+            return unsafe { self.head_gmn4_k16_h64_avx512(pool, own, opp) };
+        }
+        #[cfg(target_arch = "x86_64")]
+        if self.k > 0 && self.avx2 && self.fma {
+            // SAFETY: AVX2 and FMA detected in Net::new.
             return unsafe { self.head_gmn4_fma(pool, own, opp) };
         }
         #[cfg(target_arch = "x86_64")]
-        if is_x86_feature_detected!("avx2") {
-            // SAFETY: the CPU supports AVX2.
+        if self.avx2 {
+            // SAFETY: AVX2 detected in Net::new.
             return unsafe { self.head_avx2(pool, own, opp) };
         }
         self.head_impl(pool, own, opp)
@@ -463,10 +496,175 @@ impl Net {
         self.head_impl(pool, own, opp)
     }
 
+    /// AVX-512 specialized head for GMN4 K=16, H=64 (the built-in network):
+    /// batches the 4 corner regions (type 0) and 4 edge regions (type 1) so
+    /// FMA latency is fully hidden and weights are loaded once per 4 regions,
+    /// then runs the 64-wide hidden layer in 4 zmm registers in a single pass.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,fma")]
+    unsafe fn head_gmn4_k16_h64_avx512(&self, pools: &Pools, own: u8, opp: u8) -> f32 {
+        use std::arch::x86_64::*;
+        const K: usize = 16;
+        const H: usize = 64;
+        debug_assert_eq!(self.k, K);
+        debug_assert_eq!(self.h, H);
+        debug_assert!(self.rw.len() >= 3 * D * K);
+        debug_assert!(self.rb.len() >= 3 * K);
+        debug_assert!(self.w1t.len() >= (D + 9 * K + CAPS) * H);
+        debug_assert!(self.b1.len() >= H);
+        debug_assert!(self.w2.len() >= H);
+
+        let vnorm = _mm512_set1_ps(1.0 / (POOL_DIV * Q as f32));
+        let vzero = _mm512_setzero_ps();
+        let vone = _mm512_set1_ps(1.0);
+
+        // Convert all 9 region pools to f32 and accumulate global sum in i32.
+        let mut rf = [[0.0f32; D]; 9];
+        let mut g0 = _mm512_setzero_si512();
+        let mut g1 = _mm512_setzero_si512();
+        for r in 0..9 {
+            let rp = pools.region[r].as_ptr() as *const __m512i;
+            let i0 = _mm512_loadu_si512(rp);
+            let i1 = _mm512_loadu_si512(rp.add(1));
+            g0 = _mm512_add_epi32(g0, i0);
+            g1 = _mm512_add_epi32(g1, i1);
+            let fp = rf[r].as_mut_ptr();
+            _mm512_storeu_ps(fp, _mm512_mul_ps(_mm512_cvtepi32_ps(i0), vnorm));
+            _mm512_storeu_ps(fp.add(16), _mm512_mul_ps(_mm512_cvtepi32_ps(i1), vnorm));
+        }
+        let mut global = [0i32; D];
+        _mm512_storeu_si512(global.as_mut_ptr() as *mut __m512i, g0);
+        _mm512_storeu_si512(global.as_mut_ptr().add(16) as *mut __m512i, g1);
+
+        let rw_ptr = self.rw.as_ptr();
+        let rb_ptr = self.rb.as_ptr();
+        let mut reg_out = [[0.0f32; K]; 9];
+
+        // Type 0: 4 corner regions (0, 2, 6, 8) batched together.
+        {
+            let b = _mm512_loadu_ps(rb_ptr);
+            let (mut y0, mut y2, mut y6, mut y8) = (b, b, b, b);
+            let wbase = rw_ptr;
+            for i in 0..D {
+                let w = _mm512_loadu_ps(wbase.add(i * K));
+                y0 = _mm512_fmadd_ps(w, _mm512_set1_ps(*rf[0].get_unchecked(i)), y0);
+                y2 = _mm512_fmadd_ps(w, _mm512_set1_ps(*rf[2].get_unchecked(i)), y2);
+                y6 = _mm512_fmadd_ps(w, _mm512_set1_ps(*rf[6].get_unchecked(i)), y6);
+                y8 = _mm512_fmadd_ps(w, _mm512_set1_ps(*rf[8].get_unchecked(i)), y8);
+            }
+            _mm512_storeu_ps(reg_out[0].as_mut_ptr(), _mm512_min_ps(_mm512_max_ps(y0, vzero), vone));
+            _mm512_storeu_ps(reg_out[2].as_mut_ptr(), _mm512_min_ps(_mm512_max_ps(y2, vzero), vone));
+            _mm512_storeu_ps(reg_out[6].as_mut_ptr(), _mm512_min_ps(_mm512_max_ps(y6, vzero), vone));
+            _mm512_storeu_ps(reg_out[8].as_mut_ptr(), _mm512_min_ps(_mm512_max_ps(y8, vzero), vone));
+        }
+
+        // Type 1: 4 edge regions (1, 3, 5, 7) batched together.
+        {
+            let b = _mm512_loadu_ps(rb_ptr.add(K));
+            let (mut y1, mut y3, mut y5, mut y7) = (b, b, b, b);
+            let wbase = rw_ptr.add(D * K);
+            for i in 0..D {
+                let w = _mm512_loadu_ps(wbase.add(i * K));
+                y1 = _mm512_fmadd_ps(w, _mm512_set1_ps(*rf[1].get_unchecked(i)), y1);
+                y3 = _mm512_fmadd_ps(w, _mm512_set1_ps(*rf[3].get_unchecked(i)), y3);
+                y5 = _mm512_fmadd_ps(w, _mm512_set1_ps(*rf[5].get_unchecked(i)), y5);
+                y7 = _mm512_fmadd_ps(w, _mm512_set1_ps(*rf[7].get_unchecked(i)), y7);
+            }
+            _mm512_storeu_ps(reg_out[1].as_mut_ptr(), _mm512_min_ps(_mm512_max_ps(y1, vzero), vone));
+            _mm512_storeu_ps(reg_out[3].as_mut_ptr(), _mm512_min_ps(_mm512_max_ps(y3, vzero), vone));
+            _mm512_storeu_ps(reg_out[5].as_mut_ptr(), _mm512_min_ps(_mm512_max_ps(y5, vzero), vone));
+            _mm512_storeu_ps(reg_out[7].as_mut_ptr(), _mm512_min_ps(_mm512_max_ps(y7, vzero), vone));
+        }
+
+        // Type 2: centre region (4).
+        {
+            let mut y4 = _mm512_loadu_ps(rb_ptr.add(2 * K));
+            let wbase = rw_ptr.add(2 * D * K);
+            for i in 0..D {
+                let w = _mm512_loadu_ps(wbase.add(i * K));
+                y4 = _mm512_fmadd_ps(w, _mm512_set1_ps(*rf[4].get_unchecked(i)), y4);
+            }
+            _mm512_storeu_ps(reg_out[4].as_mut_ptr(), _mm512_min_ps(_mm512_max_ps(y4, vzero), vone));
+        }
+
+        // Hidden layer: 64 outputs in 4 zmm registers, single pass over nonzero inputs
+        // in the exact same order as `head_gmn4_fma`: captures, regions 0..9, global.
+        let b1_ptr = self.b1.as_ptr();
+        let w1t_ptr = self.w1t.as_ptr();
+        let mut a0 = _mm512_loadu_ps(b1_ptr);
+        let mut a1 = _mm512_loadu_ps(b1_ptr.add(16));
+        let mut a2 = _mm512_loadu_ps(b1_ptr.add(32));
+        let mut a3 = _mm512_loadu_ps(b1_ptr.add(48));
+
+        // Two one-hot capture rows (x = 1.0 -> simple add, exact match to mul_add(w, 1.0, a)).
+        let caps = D + 9 * K;
+        for row in [caps + own.min(4) as usize, caps + 5 + opp.min(4) as usize] {
+            let wp = w1t_ptr.add(row * H);
+            a0 = _mm512_add_ps(_mm512_loadu_ps(wp), a0);
+            a1 = _mm512_add_ps(_mm512_loadu_ps(wp.add(16)), a1);
+            a2 = _mm512_add_ps(_mm512_loadu_ps(wp.add(32)), a2);
+            a3 = _mm512_add_ps(_mm512_loadu_ps(wp.add(48)), a3);
+        }
+
+        // Region outputs (using AVX-512 nonzero bitmask to skip zero lanes branchlessly).
+        for r in 0..9 {
+            let rv = _mm512_loadu_ps(reg_out[r].as_ptr());
+            let mut nz = _mm512_cmp_ps_mask::<_CMP_NEQ_OQ>(rv, vzero);
+            let base_row = D + r * K;
+            while nz != 0 {
+                let j = nz.trailing_zeros() as usize;
+                nz &= nz - 1;
+                let vx = _mm512_set1_ps(*reg_out[r].get_unchecked(j));
+                let wp = w1t_ptr.add((base_row + j) * H);
+                a0 = _mm512_fmadd_ps(_mm512_loadu_ps(wp), vx, a0);
+                a1 = _mm512_fmadd_ps(_mm512_loadu_ps(wp.add(16)), vx, a1);
+                a2 = _mm512_fmadd_ps(_mm512_loadu_ps(wp.add(32)), vx, a2);
+                a3 = _mm512_fmadd_ps(_mm512_loadu_ps(wp.add(48)), vx, a3);
+            }
+        }
+
+        // Global pool.
+        let norm = 1.0 / (POOL_DIV * Q as f32);
+        let mut gnz0 = _mm512_cmpneq_epi32_mask(g0, _mm512_setzero_si512());
+        while gnz0 != 0 {
+            let i = gnz0.trailing_zeros() as usize;
+            gnz0 &= gnz0 - 1;
+            let vx = _mm512_set1_ps(*global.get_unchecked(i) as f32 * norm);
+            let wp = w1t_ptr.add(i * H);
+            a0 = _mm512_fmadd_ps(_mm512_loadu_ps(wp), vx, a0);
+            a1 = _mm512_fmadd_ps(_mm512_loadu_ps(wp.add(16)), vx, a1);
+            a2 = _mm512_fmadd_ps(_mm512_loadu_ps(wp.add(32)), vx, a2);
+            a3 = _mm512_fmadd_ps(_mm512_loadu_ps(wp.add(48)), vx, a3);
+        }
+        let mut gnz1 = _mm512_cmpneq_epi32_mask(g1, _mm512_setzero_si512());
+        while gnz1 != 0 {
+            let i = 16 + gnz1.trailing_zeros() as usize;
+            gnz1 &= gnz1 - 1;
+            let vx = _mm512_set1_ps(*global.get_unchecked(i) as f32 * norm);
+            let wp = w1t_ptr.add(i * H);
+            a0 = _mm512_fmadd_ps(_mm512_loadu_ps(wp), vx, a0);
+            a1 = _mm512_fmadd_ps(_mm512_loadu_ps(wp.add(16)), vx, a1);
+            a2 = _mm512_fmadd_ps(_mm512_loadu_ps(wp.add(32)), vx, a2);
+            a3 = _mm512_fmadd_ps(_mm512_loadu_ps(wp.add(48)), vx, a3);
+        }
+
+        // Clamped output dot product.
+        a0 = _mm512_min_ps(_mm512_max_ps(a0, vzero), vone);
+        a1 = _mm512_min_ps(_mm512_max_ps(a1, vzero), vone);
+        a2 = _mm512_min_ps(_mm512_max_ps(a2, vzero), vone);
+        a3 = _mm512_min_ps(_mm512_max_ps(a3, vzero), vone);
+        let w2_ptr = self.w2.as_ptr();
+        let mut sum = _mm512_mul_ps(a0, _mm512_loadu_ps(w2_ptr));
+        sum = _mm512_fmadd_ps(a1, _mm512_loadu_ps(w2_ptr.add(16)), sum);
+        sum = _mm512_fmadd_ps(a2, _mm512_loadu_ps(w2_ptr.add(32)), sum);
+        sum = _mm512_fmadd_ps(a3, _mm512_loadu_ps(w2_ptr.add(48)), sum);
+        self.b2 + _mm512_reduce_add_ps(sum)
+    }
+
     /// Fast AVX2+FMA head for GMN4 region-pooling networks. Derives the global
     /// pool by summing the 9 region pools (so `Acc::refresh` only updates one
-    /// region per dirty cell), runs branchless FMA matmuls for the region
-    /// layer, and uses FMA register tiles for the hidden layer.
+    /// region per dirty cell), batches same-type regions to hide FMA latency,
+    /// and uses 64-wide register tiles when `h % 64 == 0`.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2,fma")]
     unsafe fn head_gmn4_fma(&self, pools: &Pools, own: u8, opp: u8) -> f32 {
@@ -481,33 +679,63 @@ impl Net {
         n += 1;
 
         let mut global = [0i32; D];
+        let mut rf = [[0.0f32; D]; 9];
         for r in 0..9 {
             let reg = &pools.region[r];
             for i in 0..D {
                 global[i] += reg[i];
+                rf[r][i] = reg[i] as f32 * norm;
             }
-            let t = REGION_TYPE[r];
+        }
+        let mut reg_out = [[0.0f32; MAX_K]; 9];
+        // Batch the 4 corner regions (type 0) and 4 edge regions (type 1) to hide FMA latency.
+        for &(t, rs) in &[(0usize, [0usize, 2, 6, 8]), (1usize, [1usize, 3, 5, 7])] {
             let rw_base = t * D * k;
             let rb_base = t * k;
-            let mut rf = [0.0f32; D];
-            for i in 0..D {
-                rf[i] = reg[i] as f32 * norm;
+            for c in (0..k).step_by(8) {
+                let b: [f32; 8] = self.rb[rb_base + c..rb_base + c + 8].try_into().unwrap();
+                let (mut y0, mut y1, mut y2, mut y3) = (b, b, b, b);
+                for i in 0..D {
+                    let w: &[f32; 8] = self.rw[rw_base + i * k + c..rw_base + i * k + c + 8].try_into().unwrap();
+                    let (x0, x1, x2, x3) = (rf[rs[0]][i], rf[rs[1]][i], rf[rs[2]][i], rf[rs[3]][i]);
+                    for j in 0..8 {
+                        y0[j] = w[j].mul_add(x0, y0[j]);
+                        y1[j] = w[j].mul_add(x1, y1[j]);
+                        y2[j] = w[j].mul_add(x2, y2[j]);
+                        y3[j] = w[j].mul_add(x3, y3[j]);
+                    }
+                }
+                for (ri, yv) in [(rs[0], y0), (rs[1], y1), (rs[2], y2), (rs[3], y3)] {
+                    for j in 0..8 {
+                        reg_out[ri][c + j] = yv[j].clamp(0.0, 1.0);
+                    }
+                }
             }
+        }
+        // Centre region (type 2).
+        {
+            let rw_base = 2 * D * k;
+            let rb_base = 2 * k;
             for c in (0..k).step_by(8) {
                 let mut yv: [f32; 8] = self.rb[rb_base + c..rb_base + c + 8].try_into().unwrap();
                 for i in 0..D {
-                    let x = rf[i];
+                    let x = rf[4][i];
                     let w: &[f32; 8] = self.rw[rw_base + i * k + c..rw_base + i * k + c + 8].try_into().unwrap();
                     for j in 0..8 {
                         yv[j] = w[j].mul_add(x, yv[j]);
                     }
                 }
                 for j in 0..8 {
-                    let y = yv[j].clamp(0.0, 1.0);
-                    if y != 0.0 {
-                        active[n] = ((D + r * k + c + j) as u32, y);
-                        n += 1;
-                    }
+                    reg_out[4][c + j] = yv[j].clamp(0.0, 1.0);
+                }
+            }
+        }
+        for r in 0..9 {
+            for j in 0..k {
+                let y = reg_out[r][j];
+                if y != 0.0 {
+                    active[n] = ((D + r * k + j) as u32, y);
+                    n += 1;
                 }
             }
         }
@@ -521,7 +749,9 @@ impl Net {
         let mut buf = [0.0f32; MAX_H];
         let acc = &mut buf[..h];
         acc.copy_from_slice(&self.b1);
-        if h % 32 == 0 {
+        if h % 64 == 0 {
+            self.hidden_tiles_fma::<64>(acc, active);
+        } else if h % 32 == 0 {
             self.hidden_tiles_fma::<32>(acc, active);
         } else if h % 8 == 0 {
             self.hidden_tiles_fma::<8>(acc, active);
