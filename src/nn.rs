@@ -161,6 +161,18 @@ type Lanes = [i16; D];
 #[repr(C, align(64))]
 struct Line(Lanes);
 
+/// 16 f32 lanes on a 64-byte cache line so AVX-512 loads never straddle lines.
+#[derive(Clone, Copy)]
+#[repr(C, align(64))]
+struct F32x16([f32; 16]);
+
+fn aligned_f32s(src: &[f32]) -> Vec<F32x16> {
+    let mut out = vec![F32x16([0.0; 16]); src.len().div_ceil(16)];
+    let dst = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut f32, out.len() * 16) };
+    dst[..src.len()].copy_from_slice(src);
+    out
+}
+
 pub struct Net {
     /// ROWS rows of D, fixed point: the own-view table, then the opponent-view table.
     e: Vec<Line>,
@@ -182,6 +194,12 @@ pub struct Net {
     w1t: Vec<f32>,
     b1: Vec<f32>,
     w2: Vec<f32>,
+    /// 64-byte aligned copies of weights for cache-line-aligned AVX-512 loads.
+    rw_al: Vec<F32x16>,
+    rb_al: Vec<F32x16>,
+    w1t_al: Vec<F32x16>,
+    b1_al: Vec<F32x16>,
+    w2_al: Vec<F32x16>,
     b2: f32,
     pub scale: f32,
     avx512: bool,
@@ -408,6 +426,8 @@ impl Net {
                 }
             }
         }
+        net.rw_al = aligned_f32s(&rwt);
+        net.rb_al = aligned_f32s(&rb);
         (net.k, net.rw, net.rb) = (k, rwt, rb);
         Ok(net)
     }
@@ -423,6 +443,9 @@ impl Net {
         );
         #[cfg(not(target_arch = "x86_64"))]
         let (avx512, avx2, fma) = (false, false, false);
+        let w1t_al = aligned_f32s(&w1t);
+        let b1_al = aligned_f32s(&b1);
+        let w2_al = aligned_f32s(&w2);
         let mut net = Net {
             e,
             view: view_tables(),
@@ -435,6 +458,11 @@ impl Net {
             w1t,
             b1,
             w2,
+            rw_al: Vec::new(),
+            rb_al: Vec::new(),
+            w1t_al,
+            b1_al,
+            w2_al,
             b2,
             scale,
             avx512,
@@ -583,17 +611,17 @@ impl Net {
         _mm512_storeu_si512(global.as_mut_ptr() as *mut __m512i, g0);
         _mm512_storeu_si512(global.as_mut_ptr().add(16) as *mut __m512i, g1);
 
-        let rw_ptr = self.rw.as_ptr();
-        let rb_ptr = self.rb.as_ptr();
+        let rw_ptr = self.rw_al.as_ptr() as *const f32;
+        let rb_ptr = self.rb_al.as_ptr() as *const f32;
         let mut reg_out = [[0.0f32; K]; 9];
 
         // Type 0: 4 corner regions (0, 2, 6, 8) batched together.
         {
-            let b = _mm512_loadu_ps(rb_ptr);
+            let b = _mm512_load_ps(rb_ptr);
             let (mut y0, mut y2, mut y6, mut y8) = (b, b, b, b);
             let wbase = rw_ptr;
             for i in 0..D {
-                let w = _mm512_loadu_ps(wbase.add(i * K));
+                let w = _mm512_load_ps(wbase.add(i * K));
                 y0 = _mm512_fmadd_ps(w, _mm512_set1_ps(*rf[0].get_unchecked(i)), y0);
                 y2 = _mm512_fmadd_ps(w, _mm512_set1_ps(*rf[2].get_unchecked(i)), y2);
                 y6 = _mm512_fmadd_ps(w, _mm512_set1_ps(*rf[6].get_unchecked(i)), y6);
@@ -607,11 +635,11 @@ impl Net {
 
         // Type 1: 4 edge regions (1, 3, 5, 7) batched together.
         {
-            let b = _mm512_loadu_ps(rb_ptr.add(K));
+            let b = _mm512_load_ps(rb_ptr.add(K));
             let (mut y1, mut y3, mut y5, mut y7) = (b, b, b, b);
             let wbase = rw_ptr.add(D * K);
             for i in 0..D {
-                let w = _mm512_loadu_ps(wbase.add(i * K));
+                let w = _mm512_load_ps(wbase.add(i * K));
                 y1 = _mm512_fmadd_ps(w, _mm512_set1_ps(*rf[1].get_unchecked(i)), y1);
                 y3 = _mm512_fmadd_ps(w, _mm512_set1_ps(*rf[3].get_unchecked(i)), y3);
                 y5 = _mm512_fmadd_ps(w, _mm512_set1_ps(*rf[5].get_unchecked(i)), y5);
@@ -625,29 +653,29 @@ impl Net {
 
         // Type 2: centre region (4).
         {
-            let mut y4 = _mm512_loadu_ps(rb_ptr.add(2 * K));
+            let mut y4 = _mm512_load_ps(rb_ptr.add(2 * K));
             let wbase = rw_ptr.add(2 * D * K);
             for i in 0..D {
-                let w = _mm512_loadu_ps(wbase.add(i * K));
+                let w = _mm512_load_ps(wbase.add(i * K));
                 y4 = _mm512_fmadd_ps(w, _mm512_set1_ps(*rf[4].get_unchecked(i)), y4);
             }
             _mm512_storeu_ps(reg_out[4].as_mut_ptr(), _mm512_min_ps(_mm512_max_ps(y4, vzero), vone));
         }
 
-        let b1_ptr = self.b1.as_ptr();
-        let w1t_ptr = self.w1t.as_ptr();
-        let mut a0 = _mm512_loadu_ps(b1_ptr);
-        let mut a1 = _mm512_loadu_ps(b1_ptr.add(16));
-        let mut a2 = _mm512_loadu_ps(b1_ptr.add(32));
-        let mut a3 = _mm512_loadu_ps(b1_ptr.add(48));
+        let b1_ptr = self.b1_al.as_ptr() as *const f32;
+        let w1t_ptr = self.w1t_al.as_ptr() as *const f32;
+        let mut a0 = _mm512_load_ps(b1_ptr);
+        let mut a1 = _mm512_load_ps(b1_ptr.add(16));
+        let mut a2 = _mm512_load_ps(b1_ptr.add(32));
+        let mut a3 = _mm512_load_ps(b1_ptr.add(48));
 
         let caps = D + 9 * K;
         for row in [caps + own.min(4) as usize, caps + 5 + opp.min(4) as usize] {
             let wp = w1t_ptr.add(row * H);
-            a0 = _mm512_add_ps(_mm512_loadu_ps(wp), a0);
-            a1 = _mm512_add_ps(_mm512_loadu_ps(wp.add(16)), a1);
-            a2 = _mm512_add_ps(_mm512_loadu_ps(wp.add(32)), a2);
-            a3 = _mm512_add_ps(_mm512_loadu_ps(wp.add(48)), a3);
+            a0 = _mm512_add_ps(_mm512_load_ps(wp), a0);
+            a1 = _mm512_add_ps(_mm512_load_ps(wp.add(16)), a1);
+            a2 = _mm512_add_ps(_mm512_load_ps(wp.add(32)), a2);
+            a3 = _mm512_add_ps(_mm512_load_ps(wp.add(48)), a3);
         }
 
         for r in 0..9 {
@@ -659,10 +687,10 @@ impl Net {
                 nz &= nz - 1;
                 let vx = _mm512_set1_ps(*reg_out[r].get_unchecked(j));
                 let wp = w1t_ptr.add((base_row + j) * H);
-                a0 = _mm512_fmadd_ps(_mm512_loadu_ps(wp), vx, a0);
-                a1 = _mm512_fmadd_ps(_mm512_loadu_ps(wp.add(16)), vx, a1);
-                a2 = _mm512_fmadd_ps(_mm512_loadu_ps(wp.add(32)), vx, a2);
-                a3 = _mm512_fmadd_ps(_mm512_loadu_ps(wp.add(48)), vx, a3);
+                a0 = _mm512_fmadd_ps(_mm512_load_ps(wp), vx, a0);
+                a1 = _mm512_fmadd_ps(_mm512_load_ps(wp.add(16)), vx, a1);
+                a2 = _mm512_fmadd_ps(_mm512_load_ps(wp.add(32)), vx, a2);
+                a3 = _mm512_fmadd_ps(_mm512_load_ps(wp.add(48)), vx, a3);
             }
         }
 
@@ -673,10 +701,10 @@ impl Net {
             gnz0 &= gnz0 - 1;
             let vx = _mm512_set1_ps(*global.get_unchecked(i) as f32 * norm);
             let wp = w1t_ptr.add(i * H);
-            a0 = _mm512_fmadd_ps(_mm512_loadu_ps(wp), vx, a0);
-            a1 = _mm512_fmadd_ps(_mm512_loadu_ps(wp.add(16)), vx, a1);
-            a2 = _mm512_fmadd_ps(_mm512_loadu_ps(wp.add(32)), vx, a2);
-            a3 = _mm512_fmadd_ps(_mm512_loadu_ps(wp.add(48)), vx, a3);
+            a0 = _mm512_fmadd_ps(_mm512_load_ps(wp), vx, a0);
+            a1 = _mm512_fmadd_ps(_mm512_load_ps(wp.add(16)), vx, a1);
+            a2 = _mm512_fmadd_ps(_mm512_load_ps(wp.add(32)), vx, a2);
+            a3 = _mm512_fmadd_ps(_mm512_load_ps(wp.add(48)), vx, a3);
         }
         let mut gnz1 = _mm512_cmpneq_epi32_mask(g1, _mm512_setzero_si512());
         while gnz1 != 0 {
@@ -684,21 +712,21 @@ impl Net {
             gnz1 &= gnz1 - 1;
             let vx = _mm512_set1_ps(*global.get_unchecked(i) as f32 * norm);
             let wp = w1t_ptr.add(i * H);
-            a0 = _mm512_fmadd_ps(_mm512_loadu_ps(wp), vx, a0);
-            a1 = _mm512_fmadd_ps(_mm512_loadu_ps(wp.add(16)), vx, a1);
-            a2 = _mm512_fmadd_ps(_mm512_loadu_ps(wp.add(32)), vx, a2);
-            a3 = _mm512_fmadd_ps(_mm512_loadu_ps(wp.add(48)), vx, a3);
+            a0 = _mm512_fmadd_ps(_mm512_load_ps(wp), vx, a0);
+            a1 = _mm512_fmadd_ps(_mm512_load_ps(wp.add(16)), vx, a1);
+            a2 = _mm512_fmadd_ps(_mm512_load_ps(wp.add(32)), vx, a2);
+            a3 = _mm512_fmadd_ps(_mm512_load_ps(wp.add(48)), vx, a3);
         }
 
         a0 = _mm512_min_ps(_mm512_max_ps(a0, vzero), vone);
         a1 = _mm512_min_ps(_mm512_max_ps(a1, vzero), vone);
         a2 = _mm512_min_ps(_mm512_max_ps(a2, vzero), vone);
         a3 = _mm512_min_ps(_mm512_max_ps(a3, vzero), vone);
-        let w2_ptr = self.w2.as_ptr();
-        let mut sum = _mm512_mul_ps(a0, _mm512_loadu_ps(w2_ptr));
-        sum = _mm512_fmadd_ps(a1, _mm512_loadu_ps(w2_ptr.add(16)), sum);
-        sum = _mm512_fmadd_ps(a2, _mm512_loadu_ps(w2_ptr.add(32)), sum);
-        sum = _mm512_fmadd_ps(a3, _mm512_loadu_ps(w2_ptr.add(48)), sum);
+        let w2_ptr = self.w2_al.as_ptr() as *const f32;
+        let mut sum = _mm512_mul_ps(a0, _mm512_load_ps(w2_ptr));
+        sum = _mm512_fmadd_ps(a1, _mm512_load_ps(w2_ptr.add(16)), sum);
+        sum = _mm512_fmadd_ps(a2, _mm512_load_ps(w2_ptr.add(32)), sum);
+        sum = _mm512_fmadd_ps(a3, _mm512_load_ps(w2_ptr.add(48)), sum);
         self.b2 + _mm512_reduce_add_ps(sum)
     }
 
@@ -770,17 +798,17 @@ impl Net {
         _mm512_storeu_si512(global.as_mut_ptr() as *mut __m512i, g0);
         _mm512_storeu_si512(global.as_mut_ptr().add(16) as *mut __m512i, g1);
 
-        let rw_ptr = self.rw.as_ptr();
-        let rb_ptr = self.rb.as_ptr();
+        let rw_ptr = self.rw_al.as_ptr() as *const f32;
+        let rb_ptr = self.rb_al.as_ptr() as *const f32;
         let mut reg_out = [[0.0f32; K]; 9];
 
         // Type 0: 4 corner regions (0, 2, 6, 8) batched together.
         {
-            let b = _mm512_loadu_ps(rb_ptr);
+            let b = _mm512_load_ps(rb_ptr);
             let (mut y0, mut y2, mut y6, mut y8) = (b, b, b, b);
             let wbase = rw_ptr;
             for i in 0..D {
-                let w = _mm512_loadu_ps(wbase.add(i * K));
+                let w = _mm512_load_ps(wbase.add(i * K));
                 y0 = _mm512_fmadd_ps(w, _mm512_set1_ps(*rf[0].get_unchecked(i)), y0);
                 y2 = _mm512_fmadd_ps(w, _mm512_set1_ps(*rf[2].get_unchecked(i)), y2);
                 y6 = _mm512_fmadd_ps(w, _mm512_set1_ps(*rf[6].get_unchecked(i)), y6);
@@ -794,11 +822,11 @@ impl Net {
 
         // Type 1: 4 edge regions (1, 3, 5, 7) batched together.
         {
-            let b = _mm512_loadu_ps(rb_ptr.add(K));
+            let b = _mm512_load_ps(rb_ptr.add(K));
             let (mut y1, mut y3, mut y5, mut y7) = (b, b, b, b);
             let wbase = rw_ptr.add(D * K);
             for i in 0..D {
-                let w = _mm512_loadu_ps(wbase.add(i * K));
+                let w = _mm512_load_ps(wbase.add(i * K));
                 y1 = _mm512_fmadd_ps(w, _mm512_set1_ps(*rf[1].get_unchecked(i)), y1);
                 y3 = _mm512_fmadd_ps(w, _mm512_set1_ps(*rf[3].get_unchecked(i)), y3);
                 y5 = _mm512_fmadd_ps(w, _mm512_set1_ps(*rf[5].get_unchecked(i)), y5);
@@ -812,10 +840,10 @@ impl Net {
 
         // Type 2: centre region (4).
         {
-            let mut y4 = _mm512_loadu_ps(rb_ptr.add(2 * K));
+            let mut y4 = _mm512_load_ps(rb_ptr.add(2 * K));
             let wbase = rw_ptr.add(2 * D * K);
             for i in 0..D {
-                let w = _mm512_loadu_ps(wbase.add(i * K));
+                let w = _mm512_load_ps(wbase.add(i * K));
                 y4 = _mm512_fmadd_ps(w, _mm512_set1_ps(*rf[4].get_unchecked(i)), y4);
             }
             _mm512_storeu_ps(reg_out[4].as_mut_ptr(), _mm512_min_ps(_mm512_max_ps(y4, vzero), vone));
@@ -823,21 +851,21 @@ impl Net {
 
         // Hidden layer: 64 outputs in 4 zmm registers, single pass over nonzero inputs
         // in the exact same order as `head_gmn4_fma`: captures, regions 0..9, global.
-        let b1_ptr = self.b1.as_ptr();
-        let w1t_ptr = self.w1t.as_ptr();
-        let mut a0 = _mm512_loadu_ps(b1_ptr);
-        let mut a1 = _mm512_loadu_ps(b1_ptr.add(16));
-        let mut a2 = _mm512_loadu_ps(b1_ptr.add(32));
-        let mut a3 = _mm512_loadu_ps(b1_ptr.add(48));
+        let b1_ptr = self.b1_al.as_ptr() as *const f32;
+        let w1t_ptr = self.w1t_al.as_ptr() as *const f32;
+        let mut a0 = _mm512_load_ps(b1_ptr);
+        let mut a1 = _mm512_load_ps(b1_ptr.add(16));
+        let mut a2 = _mm512_load_ps(b1_ptr.add(32));
+        let mut a3 = _mm512_load_ps(b1_ptr.add(48));
 
         // Two one-hot capture rows (x = 1.0 -> simple add, exact match to mul_add(w, 1.0, a)).
         let caps = D + 9 * K;
         for row in [caps + own.min(4) as usize, caps + 5 + opp.min(4) as usize] {
             let wp = w1t_ptr.add(row * H);
-            a0 = _mm512_add_ps(_mm512_loadu_ps(wp), a0);
-            a1 = _mm512_add_ps(_mm512_loadu_ps(wp.add(16)), a1);
-            a2 = _mm512_add_ps(_mm512_loadu_ps(wp.add(32)), a2);
-            a3 = _mm512_add_ps(_mm512_loadu_ps(wp.add(48)), a3);
+            a0 = _mm512_add_ps(_mm512_load_ps(wp), a0);
+            a1 = _mm512_add_ps(_mm512_load_ps(wp.add(16)), a1);
+            a2 = _mm512_add_ps(_mm512_load_ps(wp.add(32)), a2);
+            a3 = _mm512_add_ps(_mm512_load_ps(wp.add(48)), a3);
         }
 
         // Region outputs (using AVX-512 nonzero bitmask to skip zero lanes branchlessly).
@@ -850,10 +878,10 @@ impl Net {
                 nz &= nz - 1;
                 let vx = _mm512_set1_ps(*reg_out[r].get_unchecked(j));
                 let wp = w1t_ptr.add((base_row + j) * H);
-                a0 = _mm512_fmadd_ps(_mm512_loadu_ps(wp), vx, a0);
-                a1 = _mm512_fmadd_ps(_mm512_loadu_ps(wp.add(16)), vx, a1);
-                a2 = _mm512_fmadd_ps(_mm512_loadu_ps(wp.add(32)), vx, a2);
-                a3 = _mm512_fmadd_ps(_mm512_loadu_ps(wp.add(48)), vx, a3);
+                a0 = _mm512_fmadd_ps(_mm512_load_ps(wp), vx, a0);
+                a1 = _mm512_fmadd_ps(_mm512_load_ps(wp.add(16)), vx, a1);
+                a2 = _mm512_fmadd_ps(_mm512_load_ps(wp.add(32)), vx, a2);
+                a3 = _mm512_fmadd_ps(_mm512_load_ps(wp.add(48)), vx, a3);
             }
         }
 
@@ -865,10 +893,10 @@ impl Net {
             gnz0 &= gnz0 - 1;
             let vx = _mm512_set1_ps(*global.get_unchecked(i) as f32 * norm);
             let wp = w1t_ptr.add(i * H);
-            a0 = _mm512_fmadd_ps(_mm512_loadu_ps(wp), vx, a0);
-            a1 = _mm512_fmadd_ps(_mm512_loadu_ps(wp.add(16)), vx, a1);
-            a2 = _mm512_fmadd_ps(_mm512_loadu_ps(wp.add(32)), vx, a2);
-            a3 = _mm512_fmadd_ps(_mm512_loadu_ps(wp.add(48)), vx, a3);
+            a0 = _mm512_fmadd_ps(_mm512_load_ps(wp), vx, a0);
+            a1 = _mm512_fmadd_ps(_mm512_load_ps(wp.add(16)), vx, a1);
+            a2 = _mm512_fmadd_ps(_mm512_load_ps(wp.add(32)), vx, a2);
+            a3 = _mm512_fmadd_ps(_mm512_load_ps(wp.add(48)), vx, a3);
         }
         let mut gnz1 = _mm512_cmpneq_epi32_mask(g1, _mm512_setzero_si512());
         while gnz1 != 0 {
@@ -876,10 +904,10 @@ impl Net {
             gnz1 &= gnz1 - 1;
             let vx = _mm512_set1_ps(*global.get_unchecked(i) as f32 * norm);
             let wp = w1t_ptr.add(i * H);
-            a0 = _mm512_fmadd_ps(_mm512_loadu_ps(wp), vx, a0);
-            a1 = _mm512_fmadd_ps(_mm512_loadu_ps(wp.add(16)), vx, a1);
-            a2 = _mm512_fmadd_ps(_mm512_loadu_ps(wp.add(32)), vx, a2);
-            a3 = _mm512_fmadd_ps(_mm512_loadu_ps(wp.add(48)), vx, a3);
+            a0 = _mm512_fmadd_ps(_mm512_load_ps(wp), vx, a0);
+            a1 = _mm512_fmadd_ps(_mm512_load_ps(wp.add(16)), vx, a1);
+            a2 = _mm512_fmadd_ps(_mm512_load_ps(wp.add(32)), vx, a2);
+            a3 = _mm512_fmadd_ps(_mm512_load_ps(wp.add(48)), vx, a3);
         }
 
         // Clamped output dot product.
@@ -887,11 +915,11 @@ impl Net {
         a1 = _mm512_min_ps(_mm512_max_ps(a1, vzero), vone);
         a2 = _mm512_min_ps(_mm512_max_ps(a2, vzero), vone);
         a3 = _mm512_min_ps(_mm512_max_ps(a3, vzero), vone);
-        let w2_ptr = self.w2.as_ptr();
-        let mut sum = _mm512_mul_ps(a0, _mm512_loadu_ps(w2_ptr));
-        sum = _mm512_fmadd_ps(a1, _mm512_loadu_ps(w2_ptr.add(16)), sum);
-        sum = _mm512_fmadd_ps(a2, _mm512_loadu_ps(w2_ptr.add(32)), sum);
-        sum = _mm512_fmadd_ps(a3, _mm512_loadu_ps(w2_ptr.add(48)), sum);
+        let w2_ptr = self.w2_al.as_ptr() as *const f32;
+        let mut sum = _mm512_mul_ps(a0, _mm512_load_ps(w2_ptr));
+        sum = _mm512_fmadd_ps(a1, _mm512_load_ps(w2_ptr.add(16)), sum);
+        sum = _mm512_fmadd_ps(a2, _mm512_load_ps(w2_ptr.add(32)), sum);
+        sum = _mm512_fmadd_ps(a3, _mm512_load_ps(w2_ptr.add(48)), sum);
         self.b2 + _mm512_reduce_add_ps(sum)
     }
 
@@ -1406,7 +1434,9 @@ impl Acc {
                 let old_k = *last_keys.get_unchecked(c);
 
                 if center == old_center {
-                    if cur_k == old_k {
+                    let mut dk = std::mem::transmute::<[u16; 4], u64>(cur_k)
+                        ^ std::mem::transmute::<[u16; 4], u64>(old_k);
+                    if dk == 0 {
                         crate::stat!(crate::stats::DIRTY_SAME, 1);
                         continue;
                     }
@@ -1416,26 +1446,26 @@ impl Acc {
                     let base1 = VIEW_ROWS + rel1 * SIDE * SIDE;
                     let mut delta = zero;
                     let mut changed = false;
-                    for d in 0..4 {
-                        let ck = cur_k[d];
-                        let ok = old_k[d];
-                        if ck != ok {
-                            let nv0 = *view_p.add(ck as usize) as usize;
-                            let ov0 = *view_p.add(ok as usize) as usize;
-                            if nv0 != ov0 {
-                                let nr = _mm512_load_si512(e_ptr.add(base0 + nv0) as *const __m512i);
-                                let or = _mm512_load_si512(e_ptr.add(base0 + ov0) as *const __m512i);
-                                delta = _mm512_add_epi16(delta, _mm512_sub_epi16(nr, or));
-                                changed = true;
-                            }
-                            let nv1 = *view_op.add(ck as usize) as usize;
-                            let ov1 = *view_op.add(ok as usize) as usize;
-                            if nv1 != ov1 {
-                                let nr = _mm512_load_si512(e_ptr.add(base1 + nv1) as *const __m512i);
-                                let or = _mm512_load_si512(e_ptr.add(base1 + ov1) as *const __m512i);
-                                delta = _mm512_add_epi16(delta, _mm512_sub_epi16(nr, or));
-                                changed = true;
-                            }
+                    while dk != 0 {
+                        let d = (dk.trailing_zeros() >> 4) as usize;
+                        dk &= !(0xFFFFu64 << (d << 4));
+                        let ck = cur_k[d] as usize;
+                        let ok = old_k[d] as usize;
+                        let nv0 = *view_p.add(ck) as usize;
+                        let ov0 = *view_p.add(ok) as usize;
+                        if nv0 != ov0 {
+                            let nr = _mm512_load_si512(e_ptr.add(base0 + nv0) as *const __m512i);
+                            let or = _mm512_load_si512(e_ptr.add(base0 + ov0) as *const __m512i);
+                            delta = _mm512_add_epi16(delta, _mm512_sub_epi16(nr, or));
+                            changed = true;
+                        }
+                        let nv1 = *view_op.add(ck) as usize;
+                        let ov1 = *view_op.add(ok) as usize;
+                        if nv1 != ov1 {
+                            let nr = _mm512_load_si512(e_ptr.add(base1 + nv1) as *const __m512i);
+                            let or = _mm512_load_si512(e_ptr.add(base1 + ov1) as *const __m512i);
+                            delta = _mm512_add_epi16(delta, _mm512_sub_epi16(nr, or));
+                            changed = true;
                         }
                     }
                     if !changed {
@@ -1936,6 +1966,8 @@ mod tests {
             let w2 = f(h);
             let b2 = f(1)[0];
             let mut net = Net::new(e, cell_bias, h, transpose(&w1, h, n_in), b1, w2, b2, 1850.0);
+            net.rw_al = aligned_f32s(&rw);
+            net.rb_al = aligned_f32s(&rb);
             (net.k, net.rw, net.rb) = (k, rw, rb);
             for b in random_boards(97 + k as u64, 8) {
                 let keys: Vec<[u16; 4]> = (0..SIZE).map(|c| std::array::from_fn(|d| b.key(c as Pos, d))).collect();

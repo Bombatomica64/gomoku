@@ -1265,7 +1265,7 @@ impl Searcher {
         let mut not_improving = false;
         if ((do_rfp || do_razor || do_fp || do_nmp) && non_pv_prunable) || self.params.impr {
             if self.quiet_node() {
-                let raw_eval = self.eval_cached(key, tt_eval, false);
+                let raw_eval = self.eval_cached(key, tt_eval, depth <= 1);
                 let mut eval = raw_eval;
                 if self.params.tteval {
                     if let Some(e) = tt_hit {
