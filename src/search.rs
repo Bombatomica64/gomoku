@@ -411,25 +411,54 @@ impl Tt {
         s[1].store(d, Ordering::Relaxed);
     }
 
-    /// Store a quiescence result (depth < 0). It never replaces a negamax
-    /// entry (depth >= 0) of the same position, nor one of another position
-    /// written in the current search generation.
+    #[inline(always)]
+    fn prefetch(&self, key: u64) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            let ptr = self.slots.as_ptr().add(key as usize & self.mask) as *const i8;
+            std::arch::x86_64::_mm_prefetch(ptr, std::arch::x86_64::_MM_HINT_T0);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = key;
+    }
+
+    /// Store a quiescence result (depth < 0), optionally fusing a newly computed
+    /// static evaluation into the same TT access (identical semantics to
+    /// `store_eval` followed by `store_q`, with half the TT reads/writes).
     #[inline]
-    fn store_q(&self, mut e: TTEntry) {
+    fn store_q_with_eval(&self, mut e: TTEntry, computed_eval: i16) {
         let s = &self.slots[e.key as usize & self.mask];
         let k = s[0].load(Ordering::Relaxed);
         let d = s[1].load(Ordering::Relaxed);
         if d != 0 {
             let same = k ^ d == e.key;
             let flag = ((d >> 39) & 3) as u8;
+            let cur_gen = self.gen.load(Ordering::Relaxed);
             if flag != EVAL_ONLY && (d >> 31) as u8 as i8 >= 0 {
-                if same || ((d >> 41) & 63) as u8 == self.gen.load(Ordering::Relaxed) {
+                if same {
+                    if computed_eval != EVAL_NONE && (d >> 47) as u16 as i16 == EVAL_NONE {
+                        let nd = (d & !(0xFFFFu64 << 47)) | ((computed_eval as u16 as u64) << 47);
+                        s[0].store(e.key ^ nd, Ordering::Relaxed);
+                        s[1].store(nd, Ordering::Relaxed);
+                    }
+                    return;
+                }
+                if ((d >> 41) & 63) as u8 == cur_gen {
                     return;
                 }
             }
-            if same && e.eval == EVAL_NONE {
-                e.eval = (d >> 47) as u16 as i16;
+            if same {
+                let old_eval = (d >> 47) as u16 as i16;
+                if e.eval == EVAL_NONE {
+                    e.eval = if old_eval != EVAL_NONE { old_eval } else { computed_eval };
+                }
+            } else if computed_eval != EVAL_NONE
+                && (flag == EVAL_ONLY || ((d >> 41) & 63) as u8 != cur_gen)
+            {
+                e.eval = computed_eval;
             }
+        } else if computed_eval != EVAL_NONE {
+            e.eval = computed_eval;
         }
         let d = self.pack(&e);
         s[0].store(e.key ^ d, Ordering::Relaxed);
@@ -535,6 +564,8 @@ pub struct Searcher {
     pub board: Board,
     pub params: Params,
     tt: Arc<Tt>,
+    nn_model: Option<&'static crate::nn::Model>,
+    policy_ref: Option<&'static crate::policy::Policy>,
     killers: [[Pos; 2]; MAX_PLY],
     static_evals: [i32; MAX_PLY],
     /// `null_move[ply]`: the move made at `ply` is a pass (`nmp`).
@@ -587,11 +618,15 @@ impl Searcher {
         let mut board = board;
         board.set_weights(params.cell);
         board.set_nn_alt(params.nn, params.nn_alt);
+        let nn_model = if params.nn { crate::nn::model_by(params.nn_alt) } else { None };
+        let policy_ref = if params.pol > 0 || params.polr > 0 { crate::policy::policy() } else { None };
         let pol_drop = if params.polr > 0 { vec![[0; SIZE]; MAX_PLY + 1] } else { Vec::new() };
         Searcher {
             board,
             params,
             tt,
+            nn_model,
+            policy_ref,
             killers: [[NO_POS; 2]; MAX_PLY],
             static_evals: [EVAL_NONE_I32; MAX_PLY],
             null_move: [false; MAX_PLY],
@@ -627,6 +662,7 @@ impl Searcher {
         self.board = board.clone();
         self.board.set_weights(self.params.cell);
         self.board.set_nn_alt(self.params.nn, self.params.nn_alt);
+        self.nn_model = if self.params.nn { crate::nn::model_by(self.params.nn_alt) } else { None };
     }
 
     pub fn clear(&mut self) {
@@ -670,7 +706,7 @@ impl Searcher {
         let me = self.board.side as usize;
         #[cfg(feature = "stats")]
         let t0 = Instant::now();
-        let model = crate::nn::model_by(self.params.nn_alt)?;
+        let model = self.nn_model.or_else(|| crate::nn::model_by(self.params.nn_alt))?;
         let logit = self.board.nn_logit_with_leaf(model, me, is_leaf)?;
         crate::stat!(crate::stats::EVAL_NN, 1);
         crate::stat!(crate::stats::NN_REFRESH_NS, t0.elapsed().as_nanos());
@@ -948,7 +984,7 @@ impl Searcher {
         }
 
         let want_pol = (self.params.pol > 0 || self.params.polr > 0) && matches!(kind, Gen::Normal | Gen::Defend3);
-        let pol_opt = if want_pol { crate::policy::policy() } else { None };
+        let pol_opt = if want_pol { self.policy_ref.or_else(crate::policy::policy) } else { None };
         let cap0 = match pol_opt {
             Some(pol) if captures_on => pol.zero_cap_score(self.board.captures[meu], self.board.captures[opu]),
             _ => 0,
@@ -1180,7 +1216,7 @@ impl Searcher {
     }
 
     #[inline]
-    fn tt_store_q(&mut self, key: u64, score: i32, flag: u8, ply: usize) {
+    fn tt_store_q_with_eval(&mut self, key: u64, score: i32, flag: u8, ply: usize, computed_eval: i16) {
         let s = if score > MATE_BOUND {
             score + ply as i32
         } else if score < -MATE_BOUND {
@@ -1188,7 +1224,10 @@ impl Searcher {
         } else {
             score
         };
-        self.tt.store_q(TTEntry { key, score: s, mv: NO_POS, depth: -1, flag, eval: EVAL_NONE });
+        self.tt.store_q_with_eval(
+            TTEntry { key, score: s, mv: NO_POS, depth: -1, flag, eval: EVAL_NONE },
+            computed_eval,
+        );
     }
 
     #[inline]
@@ -1265,7 +1304,7 @@ impl Searcher {
         }
 
         if depth <= 0 {
-            return self.qsearch(alpha, beta, ply, 0);
+            return self.qsearch_with_tt(alpha, beta, ply, 0, tt_hit);
         }
 
         let me = self.board.side;
@@ -1358,6 +1397,7 @@ impl Searcher {
         if self.params.ttfirst && ply > 0 && tt_move != NO_POS {
             if let Some(kind) = self.ttfirst_kind(tt_move) {
                 let m = tt_move;
+                self.tt.prefetch(self.board.child_hash_hint(m));
                 let st = self.board.make(m);
                 crate::stat!(crate::stats::SEARCHED_MOVES, 1);
                 let score = match Self::status_score(st, me, ply + 1) {
@@ -1443,6 +1483,7 @@ impl Searcher {
                 }
             }
             searched += 1;
+            self.tt.prefetch(self.board.child_hash_hint(m));
             let st = self.board.make(m);
             crate::stat!(crate::stats::SEARCHED_MOVES, 1);
             let score = if let Some(s) = Self::status_score(st, me, ply + 1) {
@@ -1562,11 +1603,26 @@ impl Searcher {
     /// Threat quiescence, with the transposition table when `qtt` is on.
     fn qsearch(&mut self, alpha: i32, beta: i32, ply: usize, qd: usize) -> i32 {
         if !self.params.qtt && !self.params.tteval {
-            return self.qsearch_body(alpha, beta, ply, qd, EVAL_NONE);
+            return self.qsearch_body(alpha, beta, ply, qd, EVAL_NONE, false).0;
+        }
+        let hit = self.tt_probe(self.board.hash);
+        self.qsearch_with_tt(alpha, beta, ply, qd, hit)
+    }
+
+    fn qsearch_with_tt(
+        &mut self,
+        alpha: i32,
+        beta: i32,
+        ply: usize,
+        qd: usize,
+        tt_hit: Option<TTEntry>,
+    ) -> i32 {
+        if !self.params.qtt && !self.params.tteval {
+            return self.qsearch_body(alpha, beta, ply, qd, EVAL_NONE, false).0;
         }
         let key = self.board.hash;
         let mut tt_eval = EVAL_NONE;
-        if let Some(e) = self.tt_probe(key) {
+        if let Some(e) = tt_hit {
             tt_eval = e.eval;
             if self.params.qtt && e.flag != EVAL_ONLY {
                 let s = Self::from_tt(e.score, ply);
@@ -1583,7 +1639,8 @@ impl Searcher {
                 }
             }
         }
-        let v = self.qsearch_body(alpha, beta, ply, qd, tt_eval);
+        let defer_eval = self.params.qtt && self.params.tteval && (self.params.qfours == 0 || qd >= self.params.qdepth);
+        let (v, computed_eval) = self.qsearch_body(alpha, beta, ply, qd, tt_eval, defer_eval);
         if self.params.qtt && !self.stop {
             let flag = if v >= beta {
                 LOWER
@@ -1592,14 +1649,22 @@ impl Searcher {
             } else {
                 UPPER
             };
-            self.tt_store_q(key, v, flag, ply);
+            self.tt_store_q_with_eval(key, v, flag, ply, computed_eval);
         }
         v
     }
 
     /// Threat quiescence: resolve immediate wins and forced defences against fours
     /// so that the static evaluation is only applied to "quiet" positions.
-    fn qsearch_body(&mut self, mut alpha: i32, beta: i32, ply: usize, qd: usize, tt_eval: i16) -> i32 {
+    fn qsearch_body(
+        &mut self,
+        mut alpha: i32,
+        beta: i32,
+        ply: usize,
+        qd: usize,
+        tt_eval: i16,
+        defer_eval: bool,
+    ) -> (i32, i16) {
         self.nodes += 1;
         crate::stat!(crate::stats::Q_NODES, 1);
         #[cfg(feature = "stats")]
@@ -1608,7 +1673,7 @@ impl Searcher {
         }
         self.check_time();
         if self.stop {
-            return 0;
+            return (0, EVAL_NONE);
         }
         self.seldepth = self.seldepth.max(ply);
         let me = self.board.side;
@@ -1625,6 +1690,7 @@ impl Searcher {
                 if !self.board.is_legal(c, me) {
                     continue;
                 }
+                self.tt.prefetch(self.board.child_hash_hint(c));
                 let st = self.board.make(c);
                 let s = match Self::status_score(st, me, ply + 1) {
                     Some(s) => s,
@@ -1647,19 +1713,19 @@ impl Searcher {
                     }
                 }
             }
-            return best;
+            return (best, EVAL_NONE);
         }
 
         // Winning by the fifth capture.
         if captures_on && self.board.captures[meu] >= 4 && self.board.has_capture_move(me) {
-            return MATE - ply as i32 - 1;
+            return (MATE - ply as i32 - 1, EVAL_NONE);
         }
 
         // Completing a five.
         let mut breakable_five = false;
         if self.board.p4count[meu][P4_FIVE as usize] > 0 {
             if !captures_on {
-                return MATE - ply as i32 - 1;
+                return (MATE - ply as i32 - 1, EVAL_NONE);
             }
             let mut fives = [0 as Pos; 32];
             let mut nf = 0usize;
@@ -1672,7 +1738,7 @@ impl Searcher {
             for &c in &fives[..nf] {
                 if self.board.is_legal(c, me) {
                     if self.board.is_winning_five(c, me) {
-                        return MATE - ply as i32 - 1;
+                        return (MATE - ply as i32 - 1, EVAL_NONE);
                     }
                     breakable_five = true;
                 }
@@ -1715,10 +1781,10 @@ impl Searcher {
                 }
             }
             if nb >= 2 && nc == 0 {
-                return -(MATE - ply as i32 - 2);
+                return (-(MATE - ply as i32 - 2), EVAL_NONE);
             }
             if qd >= self.params.qdepth + 2 {
-                return self.evaluate() - 2000;
+                return (self.evaluate() - 2000, EVAL_NONE);
             }
             for &c in &caps[..nc] {
                 if nb < blocks.len() && !blocks[..nb].contains(&c) {
@@ -1731,6 +1797,7 @@ impl Searcher {
                 if !self.board.is_legal(c, me) {
                     continue;
                 }
+                self.tt.prefetch(self.board.child_hash_hint(c));
                 let st = self.board.make(c);
                 let s = match Self::status_score(st, me, ply + 1) {
                     Some(s) => s,
@@ -1747,11 +1814,20 @@ impl Searcher {
                     }
                 }
             }
-            return best;
+            return (best, EVAL_NONE);
         }
 
         let is_leaf = self.params.qfours == 0 || qd >= self.params.qdepth;
-        let mut stand = self.eval_cached(self.board.hash, tt_eval, is_leaf);
+        let (mut stand, computed_eval) = if defer_eval {
+            if tt_eval != EVAL_NONE {
+                (tt_eval as i32, EVAL_NONE)
+            } else {
+                let v = self.evaluate_mode(is_leaf);
+                (v, v.clamp(-32767, 32767) as i16)
+            }
+        } else {
+            (self.eval_cached(self.board.hash, tt_eval, is_leaf), EVAL_NONE)
+        };
         crate::stat!(crate::stats::STAND, 1);
         #[cfg(feature = "stats")]
         {
@@ -1769,7 +1845,7 @@ impl Searcher {
         let learned = self.board.nn.is_some();
         if self.board.p4count[meu][P4_F4 as usize] > 0 {
             if !captures_on {
-                return MATE - ply as i32 - 3;
+                return (MATE - ply as i32 - 3, computed_eval);
             }
             if !learned {
                 stand += self.params.tempo_f4;
@@ -1781,7 +1857,7 @@ impl Searcher {
             stand += self.params.tempo_f4 / 2;
         }
         if stand >= beta || qd >= self.params.qdepth || self.params.qfours == 0 {
-            return stand;
+            return (stand, computed_eval);
         }
         // Threat-space extension: continue with our own four-making moves
         // (the opponent's forced replies are handled above).
@@ -1792,13 +1868,14 @@ impl Searcher {
             }
         }
         if fours.is_empty() {
-            return stand;
+            return (stand, computed_eval);
         }
         fours.sort_unstable_by(|a, b| b.1.cmp(&a.1));
         fours.truncate(self.params.qfours);
         let mut best = stand;
         alpha = alpha.max(stand);
         for (c, _) in fours {
+            self.tt.prefetch(self.board.child_hash_hint(c));
             let st = self.board.make(c);
             let s = match Self::status_score(st, me, ply + 1) {
                 Some(s) => s,
@@ -1815,7 +1892,7 @@ impl Searcher {
                 }
             }
         }
-        best
+        (best, computed_eval)
     }
 
     fn extract_pv(&mut self, first: Pos) -> Vec<Pos> {

@@ -192,32 +192,47 @@ struct Zobrist {
     pending: [u64; 3],
 }
 
-fn zobrist() -> &'static Zobrist {
-    use std::sync::OnceLock;
-    static Z: OnceLock<Zobrist> = OnceLock::new();
-    Z.get_or_init(|| {
-        let mut s = ZOBRIST_SEED;
-        let mut next = || {
+const ZOBRIST: Zobrist = {
+    let mut s = ZOBRIST_SEED;
+    let mut z = Zobrist { stone: [[0; SIZE]; 2], caps: [[0; 8]; 2], side: 0, pending: [0; 3] };
+    let mut p = 0;
+    while p < 2 {
+        let mut i = 0;
+        while i < SIZE {
             s ^= s << 13;
             s ^= s >> 7;
             s ^= s << 17;
-            s
-        };
-        let mut z = Zobrist { stone: [[0; SIZE]; 2], caps: [[0; 8]; 2], side: 0, pending: [0; 3] };
-        for p in 0..2 {
-            for i in 0..SIZE {
-                z.stone[p][i] = next();
-            }
-            for c in 0..8 {
-                z.caps[p][c] = next();
-            }
+            z.stone[p][i] = s;
+            i += 1;
         }
-        z.side = next();
-        for i in 1..3 {
-            z.pending[i] = next();
+        let mut c = 0;
+        while c < 8 {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            z.caps[p][c] = s;
+            c += 1;
         }
-        z
-    })
+        p += 1;
+    }
+    s ^= s << 13;
+    s ^= s >> 7;
+    s ^= s << 17;
+    z.side = s;
+    let mut i = 1;
+    while i < 3 {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        z.pending[i] = s;
+        i += 1;
+    }
+    z
+};
+
+#[inline(always)]
+fn zobrist() -> &'static Zobrist {
+    &ZOBRIST
 }
 
 #[derive(Clone)]
@@ -1452,6 +1467,14 @@ impl Board {
         self.cells[su] = EMPTY;
         self.stone_set[player as usize].clear(su);
         !breakable
+    }
+
+    /// Fast approximate child Zobrist hash for a move `s` (exact for non-capture,
+    /// non-pending moves; used to prefetch the child's TT slot before `make(s)`).
+    #[inline(always)]
+    pub fn child_hash_hint(&self, s: Pos) -> u64 {
+        let z = zobrist();
+        unsafe { self.hash ^ *z.stone[self.side as usize].get_unchecked(s as usize) ^ z.side }
     }
 
     /// Play a move for the side to move. The move must be legal.
