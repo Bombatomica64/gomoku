@@ -170,17 +170,16 @@ impl Default for CellWeights {
 #[derive(Clone, Copy)]
 struct Undo {
     pos: Pos,
-    caps: [Pos; 16],
     ncap: u8,
     prev_pending: u8,
-    prev_hash: u64,
-    old_pat_s: u32,
     old_p4_s: [u8; 2],
-    old_val_s: [i32; 2],
-    old_eval_sum: [i32; 2],
+    old_pat_s: u32,
     pat_undo_len: u32,
     p4_undo_len: u32,
     val_undo_len: u32,
+    prev_hash: u64,
+    old_val_s: [i32; 2],
+    old_eval_sum: [i32; 2],
 }
 
 const ZOBRIST_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -269,6 +268,7 @@ pub struct Board {
     /// Empty cells where the player would make five.
     pub five_set: [Bitset; 2],
     stack: Vec<Undo>,
+    cap_undo: Vec<Pos>,
     pat_undo: Vec<(u16, u32)>,
     p4_undo: Vec<(u16, u8, u8)>,
     val_undo: Vec<(u16, u8, i32)>,
@@ -305,6 +305,7 @@ impl Board {
             four_set: [Bitset::default(); 2],
             five_set: [Bitset::default(); 2],
             stack: Vec::with_capacity(512),
+            cap_undo: Vec::with_capacity(256),
             pat_undo: Vec::with_capacity(4096),
             p4_undo: Vec::with_capacity(2048),
             val_undo: Vec::with_capacity(2048),
@@ -1056,20 +1057,32 @@ impl Board {
         unsafe { self.keys.get_unchecked(ci) }
     }
 
+    /// SWAR 64-bit capture ray mask at `su` for `player`: returns `(pos_hit, neg_hit)`
+    /// where bit `16*d + 7` is set iff ray `+DIR[d]` / `-DIR[d]` captures a pair.
+    #[inline(always)]
+    fn capture_ray_hits(&self, su: usize, player: u8) -> (u64, u64) {
+        let k64: u64 = unsafe { std::mem::transmute(*self.keys.get_unchecked(su)) };
+        const LANE_6: u64 = 0x003F_003F_003F_003F;
+        const ADD_7F: u64 = 0x007F_007F_007F_007F;
+        const BIT_80: u64 = 0x0080_0080_0080_0080;
+        let (pos_pat, neg_pat) = if player == 0 {
+            (0x001A_001A_001A_001Au64, 0x0029_0029_0029_0029u64)
+        } else {
+            (0x0025_0025_0025_0025u64, 0x0016_0016_0016_0016u64)
+        };
+        let pos_hit = !(((k64 >> 8) & LANE_6) ^ pos_pat).wrapping_add(ADD_7F) & BIT_80;
+        let neg_hit = !(((k64 >> 2) & LANE_6) ^ neg_pat).wrapping_add(ADD_7F) & BIT_80;
+        (pos_hit, neg_hit)
+    }
+
     /// Would `player` playing at `s` capture at least one pair?
-    #[inline]
+    #[inline(always)]
     pub fn captures_at(&self, s: Pos, player: u8) -> bool {
         if !self.rules.captures {
             return false;
         }
-        let me = stone(player);
-        let op = stone(1 - player);
-        let s = s as isize;
-        RAYS.iter().any(|&d| {
-            self.cells[(s + d) as usize] == op
-                && self.cells[(s + 2 * d) as usize] == op
-                && self.cells[(s + 3 * d) as usize] == me
-        })
+        let (pos_hit, neg_hit) = self.capture_ray_hits(s as usize, player);
+        (pos_hit | neg_hit) != 0
     }
 
     /// Number of line directions in which playing `s` forms a free three.
@@ -1487,32 +1500,35 @@ impl Board {
         let makes_five_fast = self.p4[p as usize][su] == P4_FIVE;
         let mut u = Undo {
             pos: s,
-            caps: [0; 16],
             ncap: 0,
             prev_pending: self.pending,
-            prev_hash: self.hash,
-            old_pat_s: self.pat_packed[su],
             old_p4_s: [self.p4[0][su], self.p4[1][su]],
-            old_val_s: [self.val[0][su], self.val[1][su]],
-            old_eval_sum: self.eval_sum,
+            old_pat_s: self.pat_packed[su],
             pat_undo_len: self.pat_undo.len() as u32,
             p4_undo_len: self.p4_undo.len() as u32,
             val_undo_len: self.val_undo.len() as u32,
+            prev_hash: self.hash,
+            old_val_s: [self.val[0][su], self.val[1][su]],
+            old_eval_sum: self.eval_sum,
         };
         let z = zobrist();
         let nn_ply = self.stack.len() as u16 + 1;
-        if self.eval_dirty {
-            self.place_stone_logged::<false>(su, me, nn_ply);
-        } else {
+        let track_eval = !self.eval_dirty;
+        if track_eval {
             self.place_stone_logged::<true>(su, me, nn_ply);
+        } else {
+            self.place_stone_logged::<false>(su, me, nn_ply);
         }
         if self.rules.captures {
-            let si = s as isize;
-            let track_eval = !self.eval_dirty;
-            for &d in &RAYS {
-                let a = (si + d) as usize;
-                let b = (si + 2 * d) as usize;
-                if self.cells[a] == op && self.cells[b] == op && self.cells[(si + 3 * d) as usize] == me {
+            let (mut pos_hit, mut neg_hit) = self.capture_ray_hits(su, p);
+            if (pos_hit | neg_hit) != 0 {
+                let si = s as isize;
+                while pos_hit != 0 {
+                    let d = (pos_hit.trailing_zeros() >> 4) as usize;
+                    pos_hit &= pos_hit - 1;
+                    let off = unsafe { *DIR.get_unchecked(d) };
+                    let a = (si + off) as usize;
+                    let b = (si + 2 * off) as usize;
                     if track_eval {
                         self.remove_stone_logged::<true>(a, op, nn_ply);
                         self.remove_stone_logged::<true>(b, op, nn_ply);
@@ -1520,8 +1536,28 @@ impl Board {
                         self.remove_stone_logged::<false>(a, op, nn_ply);
                         self.remove_stone_logged::<false>(b, op, nn_ply);
                     }
-                    u.caps[u.ncap as usize] = a as Pos;
-                    u.caps[u.ncap as usize + 1] = b as Pos;
+                    self.cap_undo.push(a as Pos);
+                    self.cap_undo.push(b as Pos);
+                    u.ncap += 2;
+                    let c = self.captures[p as usize] as usize;
+                    self.hash ^= z.caps[p as usize][c.min(7)] ^ z.caps[p as usize][(c + 1).min(7)];
+                    self.captures[p as usize] += 1;
+                }
+                while neg_hit != 0 {
+                    let d = (neg_hit.trailing_zeros() >> 4) as usize;
+                    neg_hit &= neg_hit - 1;
+                    let off = unsafe { *DIR.get_unchecked(d) };
+                    let a = (si - off) as usize;
+                    let b = (si - 2 * off) as usize;
+                    if track_eval {
+                        self.remove_stone_logged::<true>(a, op, nn_ply);
+                        self.remove_stone_logged::<true>(b, op, nn_ply);
+                    } else {
+                        self.remove_stone_logged::<false>(a, op, nn_ply);
+                        self.remove_stone_logged::<false>(b, op, nn_ply);
+                    }
+                    self.cap_undo.push(a as Pos);
+                    self.cap_undo.push(b as Pos);
                     u.ncap += 2;
                     let c = self.captures[p as usize] as usize;
                     self.hash ^= z.caps[p as usize][c.min(7)] ^ z.caps[p as usize][(c + 1).min(7)];
@@ -1533,6 +1569,9 @@ impl Board {
         self.hash ^= z.side;
         self.stack.push(u);
 
+        if !makes_five_fast && self.pending == 0 && self.captures[p as usize] < 5 && (self.stones as usize) < N * N {
+            return Status::Ongoing;
+        }
         let status = self.status_after(s, p, makes_five_fast);
         if self.pending != u.prev_pending {
             self.hash ^= z.pending[u.prev_pending as usize] ^ z.pending[self.pending as usize];
@@ -1580,8 +1619,8 @@ impl Board {
                 let op_idx = (1 - p) as usize;
                 let op = stone(1 - p);
                 let diff_op = op as u16;
-                for i in (0..ncap).rev() {
-                    let cap = u.caps[i] as usize;
+                for _ in 0..ncap {
+                    let cap = self.cap_undo.pop().unwrap_unchecked() as usize;
                     self.cells[cap] = op;
                     self.stone_set[op_idx].set(cap);
                     self.stones += 1;
@@ -1751,7 +1790,9 @@ impl Board {
     }
 
     pub fn last_captures(&self) -> Vec<Pos> {
-        self.stack.last().map(|u| u.caps[..u.ncap as usize].to_vec()).unwrap_or_default()
+        let Some(u) = self.stack.last() else { return Vec::new() };
+        let n = u.ncap as usize;
+        self.cap_undo[self.cap_undo.len() - n..].to_vec()
     }
 
     pub fn history(&self) -> Vec<Pos> {
