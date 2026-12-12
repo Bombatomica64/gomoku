@@ -735,7 +735,19 @@ impl Searcher {
     }
 
     #[inline(always)]
-    fn order_score_fast(&self, c: Pos, ply: usize, tt_move: Pos, n_my: i32, n_op: i32, n_thr: i32, ord_pat: i32) -> i32 {
+    #[allow(clippy::too_many_arguments)]
+    fn order_score_fast(
+        &self,
+        c: Pos,
+        ply: usize,
+        tt_move: Pos,
+        n_my: i32,
+        n_op: i32,
+        n_thr: i32,
+        ord_pat: i32,
+        p4_me: u8,
+        p4_op: u8,
+    ) -> i32 {
         if c == tt_move {
             return 1 << 28;
         }
@@ -744,8 +756,7 @@ impl Searcher {
         let op = 1 - me;
         let ci = c as usize;
         let mut s = unsafe {
-            *ORD_ATT.get_unchecked(*b.p4[me].get_unchecked(ci) as usize)
-                + *ORD_DEF.get_unchecked(*b.p4[op].get_unchecked(ci) as usize)
+            *ORD_ATT.get_unchecked(p4_me as usize) + *ORD_DEF.get_unchecked(p4_op as usize)
         } + ord_pat;
         if (n_my | n_op | n_thr) != 0 {
             if n_my > 0 {
@@ -926,15 +937,16 @@ impl Searcher {
         let mut best_pol = i32::MIN;
         if fast_normal {
             // Directly iterate `cand_set`: already empty, near > 0, deduplicated, ascending Pos order.
-            // Zero `capture_scan`: capture/threat counts and `ord_pat` come straight from `Policy::raw_packed`.
+            // Zero `capture_scan`: capture/threat counts, `ord_pat`, and full `p4` come straight from `keys`.
             let cand_set = self.board.cand_set;
             if let Some(pol) = pol_opt {
                 for c in cand_set.iter() {
                     if self.board.is_legal(c, me) {
                         let ci = c as usize;
-                        let (v, n_my, n_op, n_thr, ord_pat) = pol.score_and_caps(&self.board, ci, meu, opu, cap0);
+                        let (v, n_my, n_op, n_thr, ord_pat, p4_me, p4_op) =
+                            pol.score_and_caps(&self.board, ci, meu, opu, cap0);
                         let (n_my, n_op, n_thr) = if captures_on { (n_my as i32, n_op as i32, n_thr as i32) } else { (0, 0, 0) };
-                        let s = self.order_score_fast(c, ply, tt_move, n_my, n_op, n_thr, ord_pat);
+                        let s = self.order_score_fast(c, ply, tt_move, n_my, n_op, n_thr, ord_pat, p4_me, p4_op);
                         self.pol_buf.push(v);
                         best_pol = best_pol.max(v);
                         out.push((c, s));
@@ -951,7 +963,9 @@ impl Searcher {
                             (0, 0, 0)
                         };
                         let ord_pat = self.board.ord_pat_sum(ci, meu);
-                        let s = self.order_score_fast(c, ply, tt_move, n_my, n_op, n_thr, ord_pat);
+                        let (p0, p1) = self.board.p4_pair_full(ci);
+                        let (p4_me, p4_op) = if meu == 0 { (p0, p1) } else { (p1, p0) };
+                        let s = self.order_score_fast(c, ply, tt_move, n_my, n_op, n_thr, ord_pat, p4_me, p4_op);
                         out.push((c, s));
                     }
                 }
@@ -960,9 +974,10 @@ impl Searcher {
             for &c in &cands_arr[..ncands] {
                 if self.board.is_legal(c, me) {
                     let ci = c as usize;
-                    let (v, n_my, n_op, n_thr, ord_pat) = pol.score_and_caps(&self.board, ci, meu, opu, cap0);
+                    let (v, n_my, n_op, n_thr, ord_pat, p4_me, p4_op) =
+                        pol.score_and_caps(&self.board, ci, meu, opu, cap0);
                     let (n_my, n_op, n_thr) = if captures_on { (n_my as i32, n_op as i32, n_thr as i32) } else { (0, 0, 0) };
-                    let s = self.order_score_fast(c, ply, tt_move, n_my, n_op, n_thr, ord_pat);
+                    let s = self.order_score_fast(c, ply, tt_move, n_my, n_op, n_thr, ord_pat, p4_me, p4_op);
                     self.pol_buf.push(v);
                     best_pol = best_pol.max(v);
                     out.push((c, s));
@@ -979,7 +994,9 @@ impl Searcher {
                         (0, 0, 0)
                     };
                     let ord_pat = self.board.ord_pat_sum(ci, meu);
-                    let s = self.order_score_fast(c, ply, tt_move, n_my, n_op, n_thr, ord_pat);
+                    let (p0, p1) = self.board.p4_pair_full(ci);
+                    let (p4_me, p4_op) = if meu == 0 { (p0, p1) } else { (p1, p0) };
+                    let s = self.order_score_fast(c, ply, tt_move, n_my, n_op, n_thr, ord_pat, p4_me, p4_op);
                     out.push((c, s));
                 }
             }
@@ -1748,7 +1765,7 @@ impl Searcher {
         let mut fours: Vec<(Pos, u8)> = Vec::new();
         for c in self.board.four_set[meu].iter() {
             if self.board.is_legal(c, me) {
-                fours.push((c, self.board.p4[meu][c as usize]));
+                fours.push((c, self.board.p4_full(meu, c as usize)));
             }
         }
         if fours.is_empty() {

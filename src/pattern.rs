@@ -55,10 +55,12 @@ pub struct Tables {
     /// Packed patterns: `pattern[0][key] | (pattern[1][key] << 4)` (64 KB, 1 lookup for both players).
     pub pattern_packed: Vec<u8>,
     /// Packed P4-relevant patterns: `PAT_R[pattern[0][key]] | (PAT_R[pattern[1][key]] << 4)` (64 KB).
-    /// Collapses `NONE/B1/F1/B2` to 0 so NN-mode `Board::make`/`unmake` skips non-threat updates.
     pub pat_r_packed: Vec<u8>,
-    /// 8 KB L1-resident bitset: bit `k` is set iff `pat_r_packed[k] != 0`.
-    pub has_p4_pat: Box<[u64; 1024]>,
+    /// Packed threat-only patterns (`>= F3`): `PAT_T[pattern[0][key]] | (PAT_T[pattern[1][key]] << 4)` (64 KB).
+    /// Collapses `NONE..=B3` to 0 so NN-mode `Board::make`/`unmake` only touches `F3/B4/F4/F5` cells.
+    pub pat_t_packed: Vec<u8>,
+    /// 8 KB L1-resident bitset: bit `k` is set iff `pat_t_packed[k] != 0` (`>= F3` for either player).
+    pub has_threat_pat: Box<[u64; 1024]>,
     /// Precomputed `ORD_PAT[pat_me] + ORD_PAT[pat_op] / 2` per `[me][key]` (values `0..=60`).
     pub ord_pat_key: [Vec<u8>; 2],
     /// free_three[player][key]: playing the centre forms a free three
@@ -69,6 +71,9 @@ pub struct Tables {
     pub combo: Vec<u8>,
     /// Compact 4 KB combo table indexed by `((r0<<9)|(r1<<6)|(r2<<3)|r3)` where `r = pat.saturating_sub(3)`.
     pub combo_fast: Vec<u8>,
+    /// Compact 4 KB threat-only combo table indexed by `PAT_T` nibbles (`0=<F3, 1=F3, 2=B4, 3=F4, 4=F5`).
+    /// Exact for `P4_FIVE`, `P4_F4`, `P4_B4_F3`, `four_set` (`>= P4_B4`), and `is_double_three` (`>= P4_F3X2`).
+    pub combo_fast_t: Vec<u8>,
     /// Packed capture counts along one line key:
     /// bits 0..2: black captures (0..=2), bits 2..4: white captures (0..=2),
     /// bits 4..6: black capture threats (0..=2), bits 6..8: white capture threats (0..=2).
@@ -77,8 +82,8 @@ pub struct Tables {
 
 impl Tables {
     #[inline(always)]
-    pub fn has_p4(&self, key: u16) -> bool {
-        unsafe { (*self.has_p4_pat.get_unchecked((key >> 6) as usize) >> (key & 63)) & 1 != 0 }
+    pub fn has_threat(&self, key: u16) -> bool {
+        unsafe { (*self.has_threat_pat.get_unchecked((key >> 6) as usize) >> (key & 63)) & 1 != 0 }
     }
 }
 
@@ -94,6 +99,7 @@ pub fn combo_index(p: [u8; 4]) -> usize {
 }
 
 const PAT_R: [usize; 16] = [0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 0, 0, 0, 0, 0, 0];
+const PAT_T: [u8; 16] = [0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 0, 0, 0, 0, 0, 0];
 
 /// Fast combined P4 lookup from a cell's 4 packed directional patterns (`u32` of 4 bytes,
 /// each byte `pat_black | (pat_white << 4)`), for player `shift / 4` (`0` black, `4` white).
@@ -115,6 +121,15 @@ pub fn combo_fast_r(t: &Tables, cell_pat_r: u32, shift: u32) -> u8 {
     let idx = (((v & 7) << 9) | (((v >> 8) & 7) << 6) | (((v >> 16) & 7) << 3) | (v >> 24)) as usize;
     // SAFETY: each nibble is in 0..=6 < 8, so idx < 4096 == combo_fast.len().
     unsafe { *t.combo_fast.get_unchecked(idx) }
+}
+
+/// Fast threat-only P4 lookup when `cell_pat_t` stores `PAT_T` nibbles (`0..=4`).
+#[inline(always)]
+pub fn combo_fast_t(t: &Tables, cell_pat_t: u32, shift: u32) -> u8 {
+    let v = (cell_pat_t >> shift) & 0x0707_0707;
+    let idx = (((v & 7) << 9) | (((v >> 8) & 7) << 6) | (((v >> 16) & 7) << 3) | (v >> 24)) as usize;
+    // SAFETY: each nibble is in 0..=4 < 8, so idx < 4096 == combo_fast_t.len().
+    unsafe { *t.combo_fast_t.get_unchecked(idx) }
 }
 
 /// Slot (0..8) of the neighbour at signed distance `i` (-4..=4, i != 0).
@@ -288,17 +303,19 @@ fn build() -> Tables {
     }
     let mut pattern_packed = vec![0u8; 65536];
     let mut pat_r_packed = vec![0u8; 65536];
-    let mut has_p4_pat = Box::new([0u64; 1024]);
+    let mut pat_t_packed = vec![0u8; 65536];
+    let mut has_threat_pat = Box::new([0u64; 1024]);
     let mut ord_pat_key = [vec![0u8; 65536], vec![0u8; 65536]];
     let mut cap_info = vec![0u8; 65536];
     for key in 0..65536usize {
         let p0 = pattern[0][key];
         let p1 = pattern[1][key];
         pattern_packed[key] = p0 | (p1 << 4);
-        let pr = (PAT_R[p0 as usize] as u8) | ((PAT_R[p1 as usize] as u8) << 4);
-        pat_r_packed[key] = pr;
-        if pr != 0 {
-            has_p4_pat[key >> 6] |= 1u64 << (key & 63);
+        pat_r_packed[key] = (PAT_R[p0 as usize] as u8) | ((PAT_R[p1 as usize] as u8) << 4);
+        let pt = PAT_T[p0 as usize] | (PAT_T[p1 as usize] << 4);
+        pat_t_packed[key] = pt;
+        if pt != 0 {
+            has_threat_pat[key >> 6] |= 1u64 << (key & 63);
         }
         ord_pat_key[0][key] = (ORD_PAT[p0 as usize] + ORD_PAT[p1 as usize] / 2) as u8;
         ord_pat_key[1][key] = (ORD_PAT[p1 as usize] + ORD_PAT[p0 as usize] / 2) as u8;
@@ -333,6 +350,7 @@ fn build() -> Tables {
     }
     let mut combo = vec![0u8; 10000];
     let mut combo_fast = vec![0u8; 4096];
+    let mut combo_fast_t = vec![0u8; 4096];
     for a in 0..NPAT as u8 {
         for b in 0..NPAT as u8 {
             for c in 0..NPAT as u8 {
@@ -348,7 +366,46 @@ fn build() -> Tables {
             }
         }
     }
-    Tables { pattern, pattern_packed, pat_r_packed, has_p4_pat, ord_pat_key, free_three, combo, combo_fast, cap_info }
+    for a in 0..5usize {
+        for b in 0..5usize {
+            for c in 0..5usize {
+                for d in 0..5usize {
+                    let mut n = [0u8; 5];
+                    n[a] += 1;
+                    n[b] += 1;
+                    n[c] += 1;
+                    n[d] += 1;
+                    let v = if n[4] > 0 {
+                        P4_FIVE
+                    } else if n[3] > 0 || n[2] >= 2 {
+                        P4_F4
+                    } else if n[2] > 0 && n[1] > 0 {
+                        P4_B4_F3
+                    } else if n[2] > 0 {
+                        P4_B4
+                    } else if n[1] >= 2 {
+                        P4_F3X2
+                    } else {
+                        P4_NONE
+                    };
+                    combo_fast_t[(a << 9) | (b << 6) | (c << 3) | d] = v;
+                }
+            }
+        }
+    }
+    Tables {
+        pattern,
+        pattern_packed,
+        pat_r_packed,
+        pat_t_packed,
+        has_threat_pat,
+        ord_pat_key,
+        free_three,
+        combo,
+        combo_fast,
+        combo_fast_t,
+        cap_info,
+    }
 }
 
 #[cfg(test)]
