@@ -143,6 +143,10 @@ pub struct Params {
     pub lmrh: i32,
     /// `rfpi=P`: `rfp` margin discount when improving, in percent of `rfp`.
     pub rfpi: i32,
+    /// `extn=N`: extend forced defences (`Defend4` / `Break`) by one ply when
+    /// they have at most `N` replies (was fixed at 2; 5 since SPSA round 3,
+    /// see docs/SPSA.md).
+    pub extn: usize,
     /// `nmp=R`: null-move pruning, base reduction `R` (0 = off). At a non-PV
     /// node with remaining depth >= `nmpd`, in a quiet position (as for
     /// `rfp`) where the side to move has no four to play and `eval >= beta`,
@@ -215,6 +219,7 @@ impl Default for Params {
             lmrb: 47,
             lmrh: 6997,
             rfpi: 69,
+            extn: 5,
             nmp: 0,
             nmp_depth: 3,
             // Learned move ordering: +38 +/-25 Elo timed (4 threads, 450 ms,
@@ -291,6 +296,7 @@ impl Params {
                 ("lmrb", None) => self.lmrb = v.clamp(-200, 300) as i32,
                 ("lmrh", None) => self.lmrh = v.clamp(100, 1_000_000) as i32,
                 ("rfpi", None) => self.rfpi = v.clamp(0, 100) as i32,
+                ("extn", None) => self.extn = v.clamp(0, 20) as usize,
                 ("nmp", None) => self.nmp = v.clamp(0, 20) as i32,
                 ("nmpd", None) => self.nmp_depth = v.clamp(1, 20) as i32,
                 ("pol", None) => self.pol = v.clamp(0, 100_000) as i32,
@@ -1448,7 +1454,7 @@ impl Searcher {
                 _ => self.evaluate(),
             };
         }
-        let extend = matches!(kind, Gen::Defend4 | Gen::Break) && moves.len() <= 2 && ply < 40;
+        let extend = matches!(kind, Gen::Defend4 | Gen::Break) && moves.len() <= self.params.extn && ply < 40;
         let new_depth = if extend { depth } else { depth - 1 };
 
         let mut best = -INF;
