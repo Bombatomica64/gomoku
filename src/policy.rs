@@ -71,9 +71,11 @@ pub fn features(b: &Board, c: Pos, my_caps: &[Pos], op_caps: &[Pos], my_threats:
     let n_my = my_caps.iter().filter(|&&x| x == c).count();
     let n_op = op_caps.iter().filter(|&&x| x == c).count();
     let n_thr = my_threats.iter().filter(|&&x| x == c).count();
+    let (p4_0, p4_1) = b.p4_pair_full(ci);
+    let (p4_me, p4_op) = if me == 0 { (p4_0, p4_1) } else { (p4_1, p4_0) };
     Feat {
         keys,
-        combo: (b.p4[me][ci] as usize * NP4 + b.p4[op][ci] as usize) as u16,
+        combo: (p4_me as usize * NP4 + p4_op as usize) as u16,
         mycap: cap_index(n_my, b.captures[me]),
         opcap: cap_index(n_op, b.captures[op]),
         thr: cap_index(n_thr, b.captures[me]),
@@ -85,6 +87,15 @@ pub struct Policy {
     /// `line` expanded over raw board keys, per side to move (no colour swap
     /// or mirror folding at search time).
     raw: [Vec<i16>; 2],
+    /// Packed per-key word for fast `score_and_caps`:
+    /// - when `raw_fits_12` is true (always for `nets/policy.bin`):
+    ///   bits 0..12 signed `raw[me][k]`, bits 12..14 `my_caps` (0..=2),
+    ///   bits 14..16 `op_caps` (0..=2), bits 16..18 `my_thr` (0..=2),
+    ///   bits 18..24 `ord_pat_key[me][k]` (0..=60),
+    ///   bits 24..27 `pat_r_me` (0..=6), bits 27..30 `pat_r_op` (0..=6).
+    /// - otherwise: bits 0..16 `raw[me][k]`, bits 16..28 `(my_caps, op_caps, my_thr)`.
+    raw_packed: [Vec<u32>; 2],
+    raw_fits_12: bool,
     combo: [i32; COMBO],
     mycap: [i32; CAP],
     opcap: [i32; CAP],
@@ -112,7 +123,9 @@ impl Policy {
         let op = 1 - me;
         let ci = c as usize;
         let raw = &self.raw[me];
-        let mut s = self.combo[b.p4[me][ci] as usize * NP4 + b.p4[op][ci] as usize];
+        let (p4_0, p4_1) = b.p4_pair_full(ci);
+        let (p4_me, p4_op) = if me == 0 { (p4_0, p4_1) } else { (p4_1, p4_0) };
+        let mut s = self.combo[p4_me as usize * NP4 + p4_op as usize];
         for d in 0..4 {
             s += raw[b.key(c, d) as usize] as i32;
         }
@@ -127,6 +140,113 @@ impl Policy {
         s
     }
 
+    /// Precomputed capture score when `(n_my, n_op, n_thr) == (0, 0, 0)`.
+    #[inline(always)]
+    pub fn zero_cap_score(&self, my_captured: u8, op_captured: u8) -> i32 {
+        self.mycap[cap_index(0, my_captured) as usize]
+            + self.opcap[cap_index(0, op_captured) as usize]
+            + self.thr[cap_index(0, my_captured) as usize]
+    }
+
+    /// Combined policy score, capture/threat counts, line-pattern order score, and full `(p4_me, p4_op)`
+    /// `(pol_score, n_my, n_op, n_thr, ord_pat_sum, p4_me, p4_op)` from 4 `raw_packed` loads alone
+    /// (zero `capture_scan`, zero `pat_r_packed` loads, zero extra cache misses).
+    #[inline(always)]
+    pub fn score_and_caps(&self, b: &Board, ci: usize, me: usize, op: usize, cap0: i32) -> (i32, usize, usize, usize, i32, u8, u8) {
+        let rp = &self.raw_packed[me];
+        let k = b.keys_at(ci);
+        let (p0, p1, p2, p3) = unsafe {
+            (
+                *rp.get_unchecked(k[0] as usize),
+                *rp.get_unchecked(k[1] as usize),
+                *rp.get_unchecked(k[2] as usize),
+                *rp.get_unchecked(k[3] as usize),
+            )
+        };
+        if self.raw_fits_12 {
+            let any = p0 | p1 | p2 | p3;
+            let (p4_me, p4_op) = if any & 0x3F00_0000 == 0 {
+                (0u8, 0u8)
+            } else {
+                let cf = crate::pattern::tables().combo_fast.as_ptr();
+                let p4_me = if any & 0x0700_0000 == 0 {
+                    0
+                } else {
+                    let idx = (((p0 >> 24) & 7) << 9)
+                        | (((p1 >> 24) & 7) << 6)
+                        | (((p2 >> 24) & 7) << 3)
+                        | ((p3 >> 24) & 7);
+                    unsafe { *cf.add(idx as usize) }
+                };
+                let p4_op = if any & 0x3800_0000 == 0 {
+                    0
+                } else {
+                    let idx = (((p0 >> 27) & 7) << 9)
+                        | (((p1 >> 27) & 7) << 6)
+                        | (((p2 >> 27) & 7) << 3)
+                        | ((p3 >> 27) & 7);
+                    unsafe { *cf.add(idx as usize) }
+                };
+                (p4_me, p4_op)
+            };
+            let mut s = unsafe { *self.combo.get_unchecked(p4_me as usize * NP4 + p4_op as usize) }
+                + (((p0 as i32) << 20) >> 20)
+                + (((p1 as i32) << 20) >> 20)
+                + (((p2 as i32) << 20) >> 20)
+                + (((p3 as i32) << 20) >> 20);
+            let ord_pat = (((p0 >> 18) & 63) + ((p1 >> 18) & 63) + ((p2 >> 18) & 63) + ((p3 >> 18) & 63)) as i32;
+            let (n_my, n_op, n_thr) = if any & 0x0003_F000 == 0 {
+                if b.rules.captures {
+                    s += cap0;
+                }
+                (0, 0, 0)
+            } else {
+                let n_my = (((p0 >> 12) & 3) + ((p1 >> 12) & 3) + ((p2 >> 12) & 3) + ((p3 >> 12) & 3)) as usize;
+                let n_op = (((p0 >> 14) & 3) + ((p1 >> 14) & 3) + ((p2 >> 14) & 3) + ((p3 >> 14) & 3)) as usize;
+                let n_thr = (((p0 >> 16) & 3) + ((p1 >> 16) & 3) + ((p2 >> 16) & 3) + ((p3 >> 16) & 3)) as usize;
+                if b.rules.captures {
+                    s += unsafe {
+                        *self.mycap.get_unchecked(cap_index(n_my, b.captures[me]) as usize)
+                            + *self.opcap.get_unchecked(cap_index(n_op, b.captures[op]) as usize)
+                            + *self.thr.get_unchecked(cap_index(n_thr, b.captures[me]) as usize)
+                    };
+                }
+                (n_my, n_op, n_thr)
+            };
+            return (s, n_my, n_op, n_thr, ord_pat, p4_me, p4_op);
+        }
+        let (p4_0, p4_1) = b.p4_pair_full(ci);
+        let (p4_me, p4_op) = if me == 0 { (p4_0, p4_1) } else { (p4_1, p4_0) };
+        let mut s = unsafe { *self.combo.get_unchecked(p4_me as usize * NP4 + p4_op as usize) }
+            + (p0 as i16 as i32)
+            + (p1 as i16 as i32)
+            + (p2 as i16 as i32)
+            + (p3 as i16 as i32);
+        let csum = (p0 >> 16) + (p1 >> 16) + (p2 >> 16) + (p3 >> 16);
+        let op_tab = &crate::pattern::tables().ord_pat_key[me];
+        let ord_pat = unsafe {
+            *op_tab.get_unchecked(k[0] as usize) as i32
+                + *op_tab.get_unchecked(k[1] as usize) as i32
+                + *op_tab.get_unchecked(k[2] as usize) as i32
+                + *op_tab.get_unchecked(k[3] as usize) as i32
+        };
+        let n_my = (csum & 0xF) as usize;
+        let n_op = ((csum >> 4) & 0xF) as usize;
+        let n_thr = ((csum >> 8) & 0xF) as usize;
+        if b.rules.captures {
+            if csum == 0 {
+                s += cap0;
+            } else {
+                s += unsafe {
+                    *self.mycap.get_unchecked(cap_index(n_my, b.captures[me]) as usize)
+                        + *self.opcap.get_unchecked(cap_index(n_op, b.captures[op]) as usize)
+                        + *self.thr.get_unchecked(cap_index(n_thr, b.captures[me]) as usize)
+                };
+            }
+        }
+        (s, n_my, n_op, n_thr, ord_pat, p4_me, p4_op)
+    }
+
     /// File format: `GPL1`, then little-endian i16 line[LINE], i32 combo[COMBO],
     /// i32 mycap[CAP], i32 opcap[CAP], i32 thr[CAP].
     pub fn parse(data: &[u8]) -> Option<Policy> {
@@ -138,7 +258,42 @@ impl Policy {
         let line: Vec<i16> = (0..LINE)
             .map(|i| i16::from_le_bytes([data[off + 2 * i], data[off + 2 * i + 1]]))
             .collect();
-        let raw = [false, true].map(|white| (0..LINE).map(|k| line[rel_key(k as u16, white) as usize]).collect());
+        let raw_fits_12 = line.iter().all(|&v| (-2048..=2047).contains(&v));
+        let raw: [Vec<i16>; 2] =
+            [false, true].map(|white| (0..LINE).map(|k| line[rel_key(k as u16, white) as usize]).collect());
+        let tabs = crate::pattern::tables();
+        let cap_tab = &tabs.cap_info;
+        let pr_tab = &tabs.pat_r_packed;
+        let raw_packed: [Vec<u32>; 2] = [0usize, 1usize].map(|me| {
+            let ord_tab = &tabs.ord_pat_key[me];
+            (0..LINE)
+                .map(|k| {
+                    let ci = cap_tab[k];
+                    let (my_c, op_c, my_t) = if me == 0 {
+                        ((ci & 3) as u32, ((ci >> 2) & 3) as u32, ((ci >> 4) & 3) as u32)
+                    } else {
+                        (((ci >> 2) & 3) as u32, (ci & 3) as u32, ((ci >> 6) & 3) as u32)
+                    };
+                    if raw_fits_12 {
+                        let pr = pr_tab[k];
+                        let (pr_me, pr_op) = if me == 0 {
+                            ((pr & 7) as u32, ((pr >> 4) & 7) as u32)
+                        } else {
+                            (((pr >> 4) & 7) as u32, (pr & 7) as u32)
+                        };
+                        let caps6 = my_c | (op_c << 2) | (my_t << 4);
+                        ((raw[me][k] as u32) & 0xFFF)
+                            | (caps6 << 12)
+                            | ((ord_tab[k] as u32) << 18)
+                            | (pr_me << 24)
+                            | (pr_op << 27)
+                    } else {
+                        let caps = my_c | (op_c << 4) | (my_t << 8);
+                        (raw[me][k] as u16 as u32) | (caps << 16)
+                    }
+                })
+                .collect()
+        });
         off += 2 * LINE;
         let mut rd = |out: &mut [i32]| {
             for v in out.iter_mut() {
@@ -146,7 +301,16 @@ impl Policy {
                 off += 4;
             }
         };
-        let mut p = Policy { line, raw, combo: [0; COMBO], mycap: [0; CAP], opcap: [0; CAP], thr: [0; CAP] };
+        let mut p = Policy {
+            line,
+            raw,
+            raw_packed,
+            raw_fits_12,
+            combo: [0; COMBO],
+            mycap: [0; CAP],
+            opcap: [0; CAP],
+            thr: [0; CAP],
+        };
         rd(&mut p.combo);
         rd(&mut p.mycap);
         rd(&mut p.opcap);
@@ -191,7 +355,24 @@ mod tests {
         b.capture_scan(1 - b.side, Some(&mut oc), None);
         for c in crate::board::all_positions() {
             if b.at(c) == crate::pattern::EMPTY {
-                assert_eq!(p.score_at(&b, c, &mc, &oc, &th), p.score(&features(&b, c, &mc, &oc, &th)));
+                let want = p.score(&features(&b, c, &mc, &oc, &th));
+                assert_eq!(p.score_at(&b, c, &mc, &oc, &th), want);
+                let me = b.side as usize;
+                let op = 1 - me;
+                let cap0 = p.zero_cap_score(b.captures[me], b.captures[op]);
+                let (got, nm, no, nt, ord_pat, p4_me, p4_op) = p.score_and_caps(&b, c as usize, me, op, cap0);
+                assert_eq!(got, want);
+                assert_eq!(nm, mc.iter().filter(|&&x| x == c).count());
+                assert_eq!(no, oc.iter().filter(|&&x| x == c).count());
+                assert_eq!(nt, th.iter().filter(|&&x| x == c).count());
+                assert_eq!((p4_me, p4_op), (b.p4[me][c as usize], b.p4[op][c as usize]));
+                let want_ord: i32 = (0..4)
+                    .map(|d| {
+                        crate::pattern::ORD_PAT[b.pat_at(me, c as usize, d) as usize]
+                            + crate::pattern::ORD_PAT[b.pat_at(op, c as usize, d) as usize] / 2
+                    })
+                    .sum();
+                assert_eq!(ord_pat, want_ord);
             }
         }
     }

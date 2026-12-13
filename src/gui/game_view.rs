@@ -197,8 +197,8 @@ impl GameView {
             all_positions()
                 .filter(|&p| board.at(p) == EMPTY)
                 .filter_map(|p| {
-                    let mine = heat_level(board.p4[side as usize][p as usize]);
-                    let theirs = heat_level(board.p4[1 - side as usize][p as usize]);
+                    let mine = heat_level(board.p4_full(side as usize, p as usize));
+                    let theirs = heat_level(board.p4_full(1 - side as usize, p as usize));
                     match (mine, theirs) {
                         (Some(m), Some(t)) if t > m => Some((p, t, false)),
                         (Some(m), _) => Some((p, m, true)),
