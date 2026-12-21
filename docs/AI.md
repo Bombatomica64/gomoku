@@ -68,13 +68,13 @@ Only empty cells within distance 2 of a stone are candidates. Then:
 3. **The opponent threatens five** (has a four) → block the five cell, or
    capture a stone out of the four, or create a capture threat (which can make
    the opponent's future five breakable). Nothing else can avoid losing. If
-   there are at most two such replies the node is **extended** (it doesn't
-   consume depth): forced sequences are searched to the end.
+   there are at most five such replies (`extn = 5`) the node is **extended**
+   (it doesn't consume depth): forced sequences are searched to the end.
 4. **The opponent threatens an open four** (has an open three) → defend (every
    cell where the opponent would make a four), make our own four, or capture.
 5. Otherwise all candidates, sorted by a fast score (patterns made for us +
    patterns blocked for the opponent + captures + killers/history), keeping the
-   best N (40 at the root, then 22, 16, 12, 10, …).
+   best N (30 at the root, then 18 at deeper plies).
 
 Every move is checked for legality (double-three) before it is searched.
 

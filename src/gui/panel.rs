@@ -105,9 +105,9 @@ impl GameView {
         let neural = game.settings().neural;
         let nets = match (neural.eval, neural.guide) {
             (false, false) => "",
-            (true, false) => " · Learned eval",
-            (false, true) => " · Transformer guide",
-            (true, true) => " · Learned eval + guide",
+            (true, false) => " · Kitsune",
+            (false, true) => " · Tengu",
+            (true, true) => " · Kitsune + Tengu",
         };
         let mut col =
             v_flex().gap_3().child(h_flex().justify_between().child(section_title("Players", cx)).child(

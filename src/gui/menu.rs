@@ -133,9 +133,9 @@ impl GomokuApp {
                     .child(section("Neural networks (bonus)"))
                     .child(
                         Switch::new("neural-eval")
-                            .label("Learned evaluation")
+                            .label("Learned evaluation (Kitsune)")
                             .checked(settings.neural.eval)
-                            .tooltip("Score positions with a small network trained on self-play")
+                            .tooltip("Score positions with Kitsune, a small network trained on self-play")
                             .on_change(cx.listener(|this, on: &bool, _, cx| {
                                 this.settings.neural.eval = *on;
                                 cx.notify();
@@ -143,9 +143,9 @@ impl GomokuApp {
                     )
                     .child(
                         Switch::new("neural-guide")
-                            .label("Transformer move guide")
+                            .label("Transformer move guide (Tengu)")
                             .checked(settings.neural.guide)
-                            .tooltip("Try first the moves a policy/value transformer prefers")
+                            .tooltip("Try first the moves Tengu (policy/value transformer) prefers")
                             .on_change(cx.listener(|this, on: &bool, _, cx| {
                                 this.settings.neural.guide = *on;
                                 cx.notify();

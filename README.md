@@ -17,11 +17,14 @@ make test       # unit + GUI smoke tests: rules, patterns, tactics
 make re | clean | fclean
 ```
 
-All default networks (`nets/small-nn.bin`, `nets/policy.bin`, `nets/transformer.bin`)
-are embedded in the binary, so first-run works with zero extra downloads. To use
-the stronger 109 MB `GMN7` network (`+33 ±18 Elo` timed), download
+All default networks — **Kitsune** (`nets/small-nn.bin`, leaf evaluator),
+**Spark** (`nets/policy.bin`, move-ordering policy), and **Tengu**
+(`nets/transformer.bin`, root move guide) — are embedded in the binary, so
+first-run works with zero extra downloads. To use **Raijin**, the stronger
+109 MB `GMN7` evaluator (`+33 ±18 Elo` timed), download
 `nn-gmn7-d64-k32-h128.bin` from the [`v0.6-r5-r6-nets`](https://github.com/Bombatomica64/gomoku/releases/tag/v0.6-r5-r6-nets)
-release and run with `GOMOKU_NN=/path/to/nn-gmn7-d64-k32-h128.bin ./Gomoku`.
+release (which also hosts **Fujin** and **Kami**) and run with
+`GOMOKU_NN=/path/to/nn-gmn7-d64-k32-h128.bin ./Gomoku`.
 
 You need Rust 1.85 or newer. On Linux, GPUI also needs the xkbcommon, wayland,
 xcb and fontconfig development packages. For headless/CLI-only builds without

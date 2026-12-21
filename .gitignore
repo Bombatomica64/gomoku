@@ -1,3 +1,5 @@
 target/
 /Gomoku
 .claude/
+__pycache__/
+*.pyc
