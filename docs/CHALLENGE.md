@@ -6,19 +6,30 @@ rule, forbidden double-three with capture exception, four-three legal)?
 
 You only need **3 steps** and zero GUI dependencies.
 
-## 1. Build the headless binary (engine + referee)
+## 1. Clone and run `make challenge`
 
 ```sh
 git clone https://github.com/Bombatomica64/gomoku.git
 cd gomoku
-cargo build --release --no-default-features
+make challenge
+```
+
+`make challenge` automatically builds the headless binary (no GUI packages
+needed), asks for the path to your `pbrain` binary, plays 20 paired openings
+(40 games) from `books/balanced.txt` at 500 ms/move, and saves the log to
+`challenge-results.jsonl`.
+
+You can also pass arguments directly without prompts:
+
+```sh
+make challenge OPPONENT="/path/to/your_pbrain" CHALLENGER="my-ai" PAIRS=20 TIME=500
 ```
 
 All default neural networks (**Kitsune**, **Spark**, **Tengu**) are embedded in
 the binary. To face **Raijin** (`+33 ±18 Elo` stronger), download
 `nn-gmn7-d64-k32-h128.bin` from the
 [`v0.6-r5-r6-nets`](https://github.com/Bombatomica64/gomoku/releases/tag/v0.6-r5-r6-nets)
-release and prefix step 3 with `GOMOKU_NN=/path/to/nn-gmn7-d64-k32-h128.bin`.
+release and run `GOMOKU_NN=/path/to/nn-gmn7-d64-k32-h128.bin make challenge`.
 
 ## 2. Add a minimal Gomocup (`pbrain`) stdin/stdout loop to your engine
 
@@ -72,7 +83,10 @@ for raw in sys.stdin:
         break
 ```
 
-## 3. Run the match
+## 3. Advanced options (`challenge.py`)
+
+For custom flags (working directory, thread count, handcrafted eval, freestyle),
+call `tools/ladder/challenge.py` directly:
 
 ```sh
 python3 tools/ladder/challenge.py \
@@ -80,7 +94,8 @@ python3 tools/ladder/challenge.py \
     --name "my-ai" \
     --pairs 20 \
     --time 500 \
-    --jobs 2
+    --jobs 2 \
+    --out challenge-results.jsonl
 ```
 
 Each opening in `books/balanced.txt` is played twice with colours swapped
