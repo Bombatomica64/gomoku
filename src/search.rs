@@ -168,6 +168,17 @@ pub struct Params {
     pub polr: i32,
     pub polro: i32,
     pub polrd: i32,
+    /// `se=M`: singular extension margin per ply (50 by default; 0 = off). When
+    /// a TT move has a lower/exact bound at `tt_depth >= depth - 3` and
+    /// `depth >= sed`, run a reduced-depth search excluding it at
+    /// `tt_score - M * depth`; if all other moves fail low, extend the TT move
+    /// by +1 ply. (+85 ±35 Elo at 4t/450ms on books/balanced.txt.)
+    pub se: i32,
+    /// `sed=D`: minimum depth for singular extensions (default 6).
+    pub sed: i32,
+    /// `semc=1`: multi-cut when the singular exclusion search fails high and
+    /// `singular_beta >= beta` (default true).
+    pub semc: bool,
 }
 
 impl Default for Params {
@@ -228,6 +239,11 @@ impl Default for Params {
             polr: 0,
             polro: 512,
             polrd: 512,
+            // Singular extensions + multi-cut: +85 +/-35 Elo (300g, 4t, 450 ms,
+            // nn=1, books/balanced.txt; 186-114-0, avg 289ms vs 297ms).
+            se: 50,
+            sed: 6,
+            semc: true,
         }
     }
 }
@@ -303,6 +319,9 @@ impl Params {
                 ("polr", None) => self.polr = v.clamp(0, 6) as i32,
                 ("polro", None) => self.polro = v.clamp(-10_000, 10_000) as i32,
                 ("polrd", None) => self.polrd = v.clamp(1, 10_000) as i32,
+                ("se", None) => self.se = v.clamp(0, 10_000) as i32,
+                ("sed", None) => self.sed = v.clamp(2, 20) as i32,
+                ("semc", None) => self.semc = v != 0,
                 _ => return Err(format!("unknown parameter {k}")),
             }
         }
@@ -581,7 +600,9 @@ pub struct Searcher {
     /// `gen_moves` for its candidates only.
     pol_drop: Vec<[i32; SIZE]>,
     history: Vec<[i32; SIZE]>,
+    skip_move: [Pos; MAX_PLY],
     move_bufs: Vec<Vec<(Pos, i32)>>,
+    se_move_buf: Vec<(Pos, i32)>,
     pol_buf: Vec<i32>,
     pol_bonus_lut: [i32; SIZE],
     cands_buf: [Pos; 361],
@@ -638,7 +659,9 @@ impl Searcher {
             null_move: [false; MAX_PLY],
             pol_drop,
             history: vec![[0; SIZE]; 2],
+            skip_move: [NO_POS; MAX_PLY],
             move_bufs: (0..MAX_PLY + 1).map(|_| Vec::with_capacity(128)).collect(),
+            se_move_buf: Vec::with_capacity(128),
             pol_buf: Vec::with_capacity(256),
             pol_bonus_lut: [0; SIZE],
             cands_buf: [0; 361],
@@ -1289,21 +1312,24 @@ impl Searcher {
         }
 
         let key = self.board.hash;
+        let skip = self.skip_move[ply];
         let mut tt_move = NO_POS;
         let mut tt_eval = EVAL_NONE;
         let mut tt_hit: Option<TTEntry> = None;
-        if let Some(e) = self.tt_probe(key) {
-            tt_hit = Some(e);
-            tt_eval = e.eval;
-            if e.flag != EVAL_ONLY {
-                tt_move = e.mv;
-                if ply > 0 && e.depth as i32 >= depth {
-                    let s = Self::from_tt(e.score, ply);
-                    match e.flag {
-                        EXACT => return s,
-                        LOWER if s >= beta => return s,
-                        UPPER if s <= alpha => return s,
-                        _ => {}
+        if skip == NO_POS {
+            if let Some(e) = self.tt_probe(key) {
+                tt_hit = Some(e);
+                tt_eval = e.eval;
+                if e.flag != EVAL_ONLY {
+                    tt_move = e.mv;
+                    if ply > 0 && e.depth as i32 >= depth {
+                        let s = Self::from_tt(e.score, ply);
+                        match e.flag {
+                            EXACT => return s,
+                            LOWER if s >= beta => return s,
+                            UPPER if s <= alpha => return s,
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -1323,7 +1349,7 @@ impl Searcher {
         let do_razor = razor > 0 && depth <= 2;
         let do_fp = fp > 0 && depth <= 2;
         let do_nmp = self.params.nmp > 0 && depth >= self.params.nmp_depth && (ply == 0 || !self.null_move[ply - 1]);
-        let non_pv_prunable = ply > 0 && !pv && beta.abs() < MATE_BOUND;
+        let non_pv_prunable = ply > 0 && !pv && skip == NO_POS && beta.abs() < MATE_BOUND;
         let mut fp_prune = false;
         let mut not_improving = false;
         if ((do_rfp || do_razor || do_fp || do_nmp) && non_pv_prunable) || self.params.impr {
@@ -1394,13 +1420,13 @@ impl Searcher {
         }
 
         // Internal iterative reduction (`iir`): reduce depth when no hash move is available.
-        if self.params.iir > 0 && ply > 0 && depth >= self.params.iir && tt_move == NO_POS {
+        if self.params.iir > 0 && ply > 0 && skip == NO_POS && depth >= self.params.iir && tt_move == NO_POS {
             depth -= 1;
         }
 
         // Hash move first (`ttfirst`): on a fail high, no move generation.
         let mut pre: Option<(Pos, i32)> = None;
-        if self.params.ttfirst && ply > 0 && tt_move != NO_POS {
+        if self.params.ttfirst && ply > 0 && skip == NO_POS && tt_move != NO_POS {
             if let Some(kind) = self.ttfirst_kind(tt_move) {
                 let m = tt_move;
                 self.tt.prefetch(self.board.child_hash_hint(m));
@@ -1438,11 +1464,19 @@ impl Searcher {
             }
         }
 
-        let mut moves = std::mem::take(&mut self.move_bufs[ply]);
+        let mut moves = if skip != NO_POS {
+            std::mem::take(&mut self.se_move_buf)
+        } else {
+            std::mem::take(&mut self.move_bufs[ply])
+        };
         let kind = self.gen_moves(ply, tt_move, &mut moves);
         crate::stat!(crate::stats::GEN_NODES, 1);
         crate::stat!(crate::stats::GEN_MOVES, moves.len());
         if moves.is_empty() {
+            if skip != NO_POS {
+                self.se_move_buf = moves;
+                return alpha;
+            }
             self.move_bufs[ply] = moves;
             if let Some((m, s)) = pre {
                 self.tt_store(key, depth, s, if s > orig_alpha { EXACT } else { UPPER }, m, ply);
@@ -1480,7 +1514,7 @@ impl Searcher {
         let do_move_fp = fp_prune && kind == Gen::Normal;
         for i in 0..moves.len() {
             let (m, ord) = moves[i];
-            if pre.is_some_and(|p| p.0 == m) {
+            if m == skip || pre.is_some_and(|p| p.0 == m) {
                 continue;
             }
             if ord < 600 && best > -MATE_BOUND {
@@ -1488,14 +1522,50 @@ impl Searcher {
                     break;
                 }
             }
+            // Singular extension (+ multi-cut): when the TT move is much better than
+            // every other move on a reduced exclusion search, extend it by +1 ply.
+            let mut move_ext = 0i32;
+            if self.params.se > 0
+                && ply > 0
+                && depth >= self.params.sed
+                && m == tt_move
+                && skip == NO_POS
+                && !extend
+                && ply < 40
+            {
+                if let Some(e) = tt_hit {
+                    if e.flag != EVAL_ONLY && (e.flag == LOWER || e.flag == EXACT) && e.depth as i32 >= depth - 3 {
+                        let tt_score = Self::from_tt(e.score, ply);
+                        if tt_score.abs() < MATE_BOUND {
+                            let s_beta = (tt_score - self.params.se * depth).max(-MATE_BOUND);
+                            let s_depth = (depth - 1) / 2;
+                            self.skip_move[ply] = m;
+                            let sv = self.negamax(s_depth, s_beta - 1, s_beta, ply);
+                            self.skip_move[ply] = NO_POS;
+                            if self.stop {
+                                break;
+                            }
+                            if sv < s_beta {
+                                move_ext = 1;
+                            } else if self.params.semc && s_beta >= beta {
+                                self.move_bufs[ply] = moves;
+                                return s_beta;
+                            } else if tt_score >= beta {
+                                move_ext = -1;
+                            }
+                        }
+                    }
+                }
+            }
+            let child_depth = new_depth + move_ext;
             searched += 1;
             self.tt.prefetch(self.board.child_hash_hint(m));
             let st = self.board.make(m);
             crate::stat!(crate::stats::SEARCHED_MOVES, 1);
             let score = if let Some(s) = Self::status_score(st, me, ply + 1) {
                 s
-            } else if i == 0 {
-                -self.negamax(new_depth, -beta, -alpha, ply + 1)
+            } else if i == 0 || searched == 1 {
+                -self.negamax(child_depth, -beta, -alpha, ply + 1)
             } else {
                 let mut r = 0;
                 // With tf_mode 1 the prior's bonus does not exempt a root move from LMR.
@@ -1530,18 +1600,18 @@ impl Searcher {
                             } else if self.history[me as usize][m as usize] >= 8192 {
                                 red -= 1;
                             }
-                            r = red.clamp(0, (new_depth - 1).max(0));
+                            r = red.clamp(0, (child_depth - 1).max(0));
                         }
                     } else if depth >= 3 && i >= 3 {
                         r = if i >= 8 { 2 } else { 1 };
                     }
                 }
-                let mut s = -self.negamax(new_depth - r, -alpha - 1, -alpha, ply + 1);
+                let mut s = -self.negamax(child_depth - r, -alpha - 1, -alpha, ply + 1);
                 if s > alpha && r > 0 {
-                    s = -self.negamax(new_depth, -alpha - 1, -alpha, ply + 1);
+                    s = -self.negamax(child_depth, -alpha - 1, -alpha, ply + 1);
                 }
                 if s > alpha && s < beta {
-                    s = -self.negamax(new_depth, -beta, -alpha, ply + 1);
+                    s = -self.negamax(child_depth, -beta, -alpha, ply + 1);
                 }
                 s
             };
@@ -1565,7 +1635,7 @@ impl Searcher {
                         crate::stat!(crate::stats::CUT_FIRST, (i == 0) as u64);
                         crate::stat!(crate::stats::CUT_IDX, i);
                         crate::stat!(crate::stats::CUT_SHALLOW, (depth <= 2) as u64);
-                        if kind == Gen::Normal {
+                        if kind == Gen::Normal && skip == NO_POS {
                             let k = &mut self.killers[ply];
                             if k[0] != m {
                                 k[1] = k[0];
@@ -1590,6 +1660,10 @@ impl Searcher {
                     }
                 }
             }
+        }
+        if skip != NO_POS {
+            self.se_move_buf = moves;
+            return if searched == 0 { alpha } else { best.max(-INF + 1) };
         }
         self.move_bufs[ply] = moves;
         if self.stop {

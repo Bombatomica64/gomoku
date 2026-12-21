@@ -1,0 +1,682 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gomoku, explained: 42 evaluation cheat sheet</title>
+<style>
+:root{
+  --bg:#fbfbfa; --panel:#f3f3f1; --fg:#1d1f21; --muted:#5d6166; --line:#dcdcd8; --accent:#2457a6;
+  --accent-soft:#e6eefb; --code:#eeeeec; --term:#2457a6; --ok:#2f7d4f; --warn:#a4512a; --box:#ffffff;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+  --sans:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+}
+@media (prefers-color-scheme:dark){:root{
+  --bg:#16181b; --panel:#1d2024; --fg:#e4e5e7; --muted:#9a9fa6; --line:#2e3238; --accent:#7aa7ec;
+  --accent-soft:#1f2b3d; --code:#23272c; --term:#8db5f0; --ok:#6cc08f; --warn:#e09a72; --box:#1b1e22;
+}}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth;scroll-padding-top:16px}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.65 var(--sans)}
+code,pre{font-family:var(--mono);font-size:.88em}
+code{background:var(--code);padding:.08em .32em;border-radius:3px}
+pre{background:var(--code);padding:12px 14px;border-radius:6px;overflow:auto;line-height:1.45}
+pre code{background:none;padding:0}
+a{color:var(--accent)}
+.grid{display:grid;grid-template-columns:260px minmax(0,1fr) 390px;min-height:100vh}
+/* left: sections */
+#toc{position:sticky;top:0;height:100vh;overflow:auto;padding:22px 16px 40px 20px;border-right:1px solid var(--line);
+  background:var(--panel);font-size:14px}
+#toc .t{font-weight:600;letter-spacing:.02em;margin:0 0 10px;color:var(--muted);font-size:12px;text-transform:uppercase}
+#toc a{display:block;color:var(--fg);text-decoration:none;padding:4px 8px;border-radius:5px;line-height:1.35}
+#toc a.sub{padding-left:20px;color:var(--muted);font-size:13px}
+#toc a:hover{background:var(--accent-soft)}
+#toc a.active{background:var(--accent-soft);color:var(--accent);font-weight:600}
+#toc .progress{height:3px;background:var(--line);border-radius:2px;margin:0 0 14px}
+#toc .progress i{display:block;height:3px;width:0;background:var(--accent);border-radius:2px}
+/* middle: main text */
+main{padding:28px 40px 120px;max-width:840px;width:100%;margin:0 auto}
+main h1{font-size:30px;line-height:1.25;margin:.2em 0 .5em}
+main h2{font-size:22px;margin:2.2em 0 .6em;padding-top:.4em;border-top:1px solid var(--line)}
+main h3{font-size:17px;margin:1.4em 0 .4em}
+main p,main li{max-width:74ch}
+.doc-meta{color:var(--muted);font-size:13px}
+.lead-box{background:var(--box);border:1px solid var(--line);border-radius:8px;padding:6px 16px;margin:14px 0}
+.callout{background:var(--accent-soft);border-left:3px solid var(--accent);border-radius:6px;padding:10px 14px;margin:14px 0;font-size:15px}
+.callout.warn{background:color-mix(in srgb,var(--warn) 10%,transparent);border-left-color:var(--warn)}
+.heading-anchor{color:var(--line);text-decoration:none;margin-left:.3em;font-weight:400}
+.heading-anchor:hover{color:var(--accent)}
+table{border-collapse:collapse;margin:1em 0;font-size:14px;width:100%}
+th,td{border:1px solid var(--line);padding:6px 9px;text-align:left;vertical-align:top}
+th{background:var(--panel)}
+.qa details{border:1px solid var(--line);border-radius:6px;padding:8px 12px;margin:8px 0;background:var(--box)}
+.qa summary{cursor:pointer;font-weight:600}
+.qa details[open] summary{margin-bottom:8px;color:var(--accent)}
+.kbd{display:inline-block;font-family:var(--mono);font-size:12px;padding:1px 6px;border:1px solid var(--line);border-radius:4px;background:var(--box)}
+/* terms in text */
+.term{all:unset;cursor:pointer;color:inherit;border-bottom:1px dotted var(--term);text-decoration:none}
+.term:hover,.term:focus-visible{color:var(--term);border-bottom-style:solid;outline:none}
+code .term{border-bottom-color:var(--term)}
+.term.on{background:var(--accent-soft);color:var(--term)}
+/* right: dictionary */
+#dict{position:sticky;top:0;height:100vh;overflow:auto;border-left:1px solid var(--line);background:var(--panel);
+  padding:20px 20px 60px;font-size:15px}
+#dict .t{font-weight:600;color:var(--muted);font-size:12px;letter-spacing:.02em;text-transform:uppercase;margin:0 0 8px}
+#dict input{width:100%;padding:7px 10px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg);
+  font:inherit;font-size:14px}
+#entry{margin:14px 0 18px}
+#entry .empty{color:var(--muted);font-size:14px}
+#entry h3{margin:0 0 2px;font-size:20px}
+#entry .kind{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.03em;margin-bottom:10px}
+#entry p{margin:.55em 0}
+#entry .where{font-size:13px;color:var(--muted);border-top:1px solid var(--line);padding-top:8px;margin-top:12px}
+#entry .see a{cursor:pointer;margin-right:8px;display:inline-block}
+#entry .back{all:unset;cursor:pointer;color:var(--accent);font-size:13px;margin-bottom:8px;display:inline-block}
+#entry svg{width:100%;height:auto;display:block;margin:10px 0;background:var(--box);border:1px solid var(--line);border-radius:6px}
+#list{columns:2;column-gap:14px;font-size:13.5px;margin-top:6px}
+#list a{display:block;text-decoration:none;color:var(--fg);padding:2px 4px;border-radius:4px;break-inside:avoid}
+#list a:hover,#list a.on{background:var(--accent-soft);color:var(--accent)}
+#list .g{column-span:all;color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.04em;margin:10px 0 2px}
+#dict-toggle{display:none}
+svg text{font-family:var(--sans);fill:var(--fg)}
+svg .box{fill:var(--panel);stroke:var(--line)}
+svg .hl{fill:var(--accent-soft);stroke:var(--accent);stroke-width:1.6}
+svg .ln{stroke:var(--muted);fill:none;stroke-width:1.3}
+svg .ln.hl2{stroke:var(--accent);stroke-width:2}
+svg .sm{font-size:10px;fill:var(--muted)}
+svg .warn{stroke:var(--warn)}
+svg .ok{fill:var(--ok)}
+@media (max-width:1180px){
+  .grid{grid-template-columns:220px minmax(0,1fr)}
+  #dict{position:fixed;right:0;top:0;width:min(410px,92vw);transform:translateX(100%);transition:transform .18s ease;
+    z-index:5;box-shadow:-6px 0 20px rgba(0,0,0,.18)}
+  #dict.open{transform:none}
+  #dict-toggle{display:block;position:fixed;right:14px;bottom:14px;z-index:6;padding:9px 14px;border-radius:20px;
+    border:1px solid var(--line);background:var(--box);color:var(--fg);font:inherit;font-size:14px;cursor:pointer}
+}
+@media (max-width:760px){
+  .grid{grid-template-columns:1fr}
+  #toc{position:static;height:auto;border-right:0;border-bottom:1px solid var(--line)}
+  main{padding:20px 18px 100px}
+}
+@media print{#toc,#dict,#dict-toggle{display:none}.grid{display:block}.term{border:0}}
+</style>
+</head>
+<body>
+<div class="grid">
+  <nav id="toc" aria-label="Sections">
+    <div class="t">Sections</div>
+    <div class="progress"><i></i></div>
+    <div id="toclinks"></div>
+  </nav>
+
+  <main>
+    <header class="doc-header">
+      <div class="doc-meta">42 Gomoku • evaluation cheat sheet &amp; defense script</div>
+      <h1>Gomoku, explained: how the engine, rules &amp; UI work</h1>
+      <div class="lead-box">
+        <p>Everything you need to explain this project calmly during a 42 peer evaluation: the rules and edge cases, how the board updates in O(1), how alpha-beta reaches depth 12 in under 400 ms, how both the handcrafted and neural evaluations work, how the GPUI app stays responsive, and a click-by-click demo script. <b>Click any underlined word</b> to open a plain-English explanation (and diagram) in the dictionary on the right.</p>
+      </div>
+    </header>
+
+    <section id="section-1">
+      <h2>1. The 30-second pitch <a href="#section-1" class="heading-anchor">¶</a></h2>
+      <p>This is a Rust implementation of the 42 Gomoku subject: a 19×19 board with Pente-style captures (10 stones win), the endgame-capture rule, and forbidden double-threes, paired with a desktop GUI built on GPUI Kit and an alpha-beta Negamax engine that completes depth 10–13 in under half a second.</p>
+      <table>
+        <thead><tr><th>Check</th><th>Result</th><th>Where</th></tr></thead>
+        <tbody>
+          <tr><td>Build &amp; relink</td><td><code>make</code> builds <code>./Gomoku</code> with 0 warnings; repeat <code>make</code> does nothing. Offline: default nets are embedded via <code>include_bytes!</code>.</td><td><code>Makefile</code>, <code>Cargo.toml</code></td></tr>
+          <tr><td>Tests</td><td><code>make test</code>: <b>74 passed, 0 failed</b> (43 engine/rules/NN + 31 GUI/headless UI).</td><td><code>src/board.rs</code>, <code>src/gui/</code></td></tr>
+          <tr><td>Speed &amp; depth</td><td><code>./Gomoku --bench --p threads=4,nn=1</code>: <b>351 ms avg, depth 12.0</b> (~4.5 Mn/s). Handcrafted (<code>nn=0</code>): <b>268 ms avg, depth 12.2</b>.</td><td><code>src/cli.rs</code>, <code>src/search.rs</code></td></tr>
+          <tr><td>Strength</td><td><b>#1</b> on a 580-game Elo ladder against 6 top GitHub 42 Gomoku repos (+65 Elo with Kitsune; 0 forfeits).</td><td><code>docs/LADDER.md</code></td></tr>
+        </tbody>
+      </table>
+      <pre><code>src/
+  pattern.rs   # 65,536-entry precomputed line tables (threats + free-three rule)
+  board.rs     # 27x27 padded board, rules, captures, pending five, incremental make/unmake
+  search.rs    # Negamax, alpha-beta, PVS, TT, Lazy SMP, threat gen_moves, qsearch, eval
+  policy.rs    # Spark: table-lookup learned move ordering (nets/policy.bin)
+  nn.rs        # Kitsune (GMN4) &amp; Raijin/Fujin (GMN7) incremental neural evaluators
+  tf.rs        # Tengu: optional root policy/value transformer (nets/transformer.bin)
+  gui/         # GPUI Kit UI: pure game.rs controller + background AiWorker thread</code></pre>
+    </section>
+
+    <section id="section-2">
+      <h2>2. Rules &amp; tricky edge cases <a href="#section-2" class="heading-anchor">¶</a></h2>
+      <p>Every rule lives in <code>src/board.rs</code> and <code>src/pattern.rs</code>, so the GUI, the search tree, and the referee all enforce the exact same ruleset (<code>Rules::SUBJECT</code>).</p>
+
+      <p><strong>Five or more wins.</strong> Any horizontal, vertical, or diagonal run of <b>≥ 5</b> stones of the same colour wins (overlines of 6+ count, as specified by the 42 subject). Checked in <code>Board::status_after</code>.</p>
+
+      <p><strong>Pente captures (10 stones win).</strong> Playing a stone that flanks <i>exactly two</i> opponent stones (<code>X O O X</code>) along any of the 8 rays removes both opponent stones and adds 1 captured pair. Reaching <b>5 pairs (10 stones)</b> wins immediately. Moving <i>into</i> a flanked gap (<code>X O _ X</code> → O plays the gap) is <b>safe</b> — only active flanking captures. Multiple pairs can be captured in a single move.</p>
+
+      <p><strong>Endgame capture (pending five).</strong> A 5-in-a-row only wins immediately if the opponent cannot break it on the very next turn. When a move makes five, <code>Board::five_breakable</code> tries every legal capture the opponent has: if any capture either removes a stone from the five (leaving no remaining five) or gives the opponent their 5th captured pair, the five does <b>not</b> win yet — <code>Board::pending</code> is set to <code>player + 1</code>. On the next move, if the opponent fails to break it (or win by 5th capture), the pending five wins.</p>
+
+      <p><strong>Forbidden double-three.</strong> Playing a move that simultaneously creates two or more free threes is forbidden (<code>Board::is_double_three</code>), with two crucial rules evaluators love to test:</p>
+      <ul>
+        <li><b>Capture exception:</b> if the move captures at least one pair, it is <b>legal</b> even if it forms two free threes (<code>!self.captures_at(s, player)</code>).</li>
+        <li><b>Four-three is legal:</b> a free three is specifically an alignment of <i>three</i> stones that can become an open four (<code>.XXXX.</code>) with one more stone (e.g. <code>.XXX.</code>, <code>.X.XX.</code>, <code>.XX.X.</code>). A line that is already a four (<code>XXX.X</code> or <code>XXXX.</code>) is <b>not</b> counted as a free three, so creating a four and a three at once is allowed.</li>
+      </ul>
+
+      <p><strong>Opening bonuses (Pro, Long Pro, Swap, Swap2).</strong> Implemented in <code>Board::opening_allows</code> and <code>gui/game.rs</code> (<code>Phase::Place</code> / <code>Phase::Choose</code> / <code>Phase::Play</code>). Pro forces Black's 1st stone on the centre and 2nd stone at King distance ≥ 3 (Long Pro ≥ 4). In Swap/Swap2, when the AI opens, it places balanced stones near the centre (<code>balanced_stone</code>) and chooses its colour from a timed search score.</p>
+    </section>
+
+    <section id="section-3">
+      <h2>3. Board representation &amp; incremental updates <a href="#section-3" class="heading-anchor">¶</a></h2>
+      <p>Speed starts in <code>src/board.rs</code>. An alpha-beta search calls <code>make</code> and <code>unmake</code> millions of times per second, so the board is designed to avoid allocations, cloning, and bounds checks.</p>
+
+      <p><strong>27×27 padded array.</strong> The 19×19 board sits inside a <code>27 × 27</code> flat array (<code>PAD = 4</code> wall cells on all four sides). Any lookup up to 4 cells away along any of the 4 axes (<code>DIR = [1, 27, 28, 26]</code>) stays safely in bounds with zero <code>if x &lt; 19</code> checks.</p>
+
+      <p><strong>16-bit line keys &amp; precomputed tables.</strong> Every empty cell keeps four <code>u16</code> line keys (one per axis): the 4 cells on the left and 4 cells on the right, 2 bits each (empty / black / white / wall) = 16 bits = 65,536 possible lines. At startup, <code>pattern::tables()</code> classifies every key for both players into a pattern (<code>F5</code>, <code>F4</code>, <code>B4</code>, <code>F3</code>, <code>B3</code>, <code>F2</code>, <code>B2</code>, <code>F1</code>, <code>B1</code>) and a boolean <code>is_free_three</code>. Checking double-three is just <b>4 array lookups</b>.</p>
+
+      <p><strong>Cell combination (P4 code) &amp; bitsets.</strong> The 4 directional patterns of a cell are packed into one <code>u32</code> (<code>pat_packed</code>) and combined into a single <code>P4</code> threat code (<code>FIVE</code>, <code>F4</code>, <code>B4F3</code>, <code>B4</code>, <code>F3X2</code>, <code>F3</code>, …). Bitsets (<code>cand_set</code>, <code>stone_set</code>, <code>four_set</code>, <code>five_set</code>) let move generation jump straight to candidate or forcing cells without scanning all 361 squares.</p>
+
+      <p><strong>Incremental make/unmake.</strong> Placing or removing a stone only changes the line keys of the <b>32 cells</b> within 4 squares along the 4 axes. Capture detection uses SWAR 64-bit bit-twiddling across all 4 axes at once. <code>Board::make</code> pushes a compact 56-byte <code>Undo</code> record plus flat undo logs (<code>cap_undo</code>, <code>pat_undo</code>, <code>p4_undo</code>, <code>val_undo</code>); <code>Board::unmake</code> pops them back to the exact prior state — no heap allocations, no board cloning. In Kitsune mode (<code>nn=1</code>), <code>eval_sum</code> is skipped (<code>eval_dirty = true</code>) and only threat-level <code>P4</code> codes (<code>F3+</code>) are maintained incrementally.</p>
+    </section>
+
+    <section id="section-4">
+      <h2>4. The search: Min-Max → Negamax + Alpha-Beta <a href="#section-4" class="heading-anchor">¶</a></h2>
+      <p>The entire search lives in <code>src/search.rs</code> (<code>Searcher::search</code> → <code>negamax</code> → <code>qsearch</code>).</p>
+
+      <p><strong>Min-Max &amp; Negamax.</strong> Min-Max alternates maximizing our score and minimizing the opponent's. Because Gomoku is zero-sum, <code>negamax</code> writes both as one function: scores are always from the side-to-move's perspective, and <code>score(node) = max(-negamax(child))</code>. Exact wins/losses are scored <code>±(MATE - ply)</code> so the engine prefers faster wins and delays losses.</p>
+
+      <p><strong>Alpha-beta pruning.</strong> We carry a window <code>[alpha, beta]</code>: <code>alpha</code> is the best score the side to move is already guaranteed, <code>beta</code> is the ceiling the opponent will allow. If a child returns <code>score &gt;= beta</code>, the opponent would never let us enter this node, so we cut off immediately. With strong move ordering, alpha-beta reduces the tree from <code>O(b^d)</code> toward <code>O(b^(d/2))</code> — which is why ordering is everything.</p>
+
+      <p><strong>Iterative deepening &amp; time control.</strong> <code>Searcher::search</code> searches depth 1, 2, 3, … up to <code>max_depth = 40</code>. Each completed depth fills the transposition table and improves move ordering for the next depth. If time runs out mid-iteration, the previous completed depth's best move is returned. Once <code>min_depth = 10</code> is complete, it stops starting new iterations past <code>id_cut = 42%</code> of <code>time_ms</code> (450 ms); if depth 10 isn't finished yet, it may extend up to <code>hard_ms = 1000</code> (in the GUI, <code>time_ms</code> is capped at <code>MAX_TIME_MS = 480</code> ms).</p>
+
+      <p><strong>Transposition table &amp; Zobrist hashing.</strong> Different move orders reach the same board. Each state has an incrementally maintained 64-bit Zobrist hash mixing <code>stones ⊕ side ⊕ captures ⊕ pending</code>. The lock-free atomic transposition table (<code>2^22</code> entries by default) stores <code>(hash, best_move, score, depth, bound_flag, static_eval)</code>. On a hit with sufficient depth, an <code>EXACT</code> bound returns immediately, while <code>LOWER</code>/<code>UPPER</code> tighten <code>alpha</code>/<code>beta</code>. Even a shallow hit gives us the <code>tt_move</code> to try first.</p>
+
+      <p><strong>PVS &amp; aspiration windows.</strong> Principal Variation Search searches the first (best-ordered) move with the full <code>[alpha, beta]</code> window, then searches all remaining moves with a cheap null window <code>[alpha, alpha + 1]</code> just to prove they're worse; only if one beats <code>alpha</code> is it re-searched fully. From depth 4, the root uses an aspiration window (<code>±424</code> around the previous depth's score) and widens exponentially on fail-low/fail-high.</p>
+
+      <p><strong>Threat-based move generation (the secret to depth 10+).</strong> On a 19×19 board there are up to 361 moves. <code>gen_moves</code> cuts branching factor drastically using 5 priority tiers:</p>
+      <pre><code>1. Win now       (complete 5, or 5th capture)      -&gt; only winning moves
+2. Break         (opponent has a pending 5)         -&gt; only our captures
+3. Defend4       (opponent has a 4)                 -&gt; blocks, captures, or cap threats
+4. Defend3       (opponent has an open 3)           -&gt; defences, our own 4s, or captures
+5. Normal        (quiet position, dist &lt;= 2)        -&gt; top 30 at root, top 18 deeper</code></pre>
+
+      <p><strong>Move ordering, pruning &amp; extensions.</strong> Candidates are ordered by: TT move → tactical patterns &amp; captures → Spark learned policy (<code>pol = 160</code>) → killer moves &amp; history heuristic with gravity/malus (<code>hmal</code>). On top of alpha-beta, the engine uses SPSA-tuned modern search techniques:</p>
+      <table>
+        <thead><tr><th>Technique</th><th>Default</th><th>What it does</th></tr></thead>
+        <tbody>
+          <tr><td>Forced-defence extension</td><td><code>extn = 5</code></td><td><code>Defend4</code> / <code>Break</code> nodes with ≤ 5 replies extend by +1 ply so forced tactics are read to the end.</td></tr>
+          <tr><td>Singular extensions &amp; multi-cut</td><td><code>se = 50, sed = 6</code></td><td>At depth ≥ 6, if a TT move beats every other move on a reduced exclusion search, extend it by +1 ply (or multi-cut if another move also fails high above <code>beta</code>). <b>+85 ±35 Elo</b> at 4t/450 ms.</td></tr>
+          <tr><td>LMR (Late Move Reductions)</td><td><code>lmr2 = 141</code></td><td>Late quiet moves are searched shallower first (logarithmic in depth &amp; move index, adjusted by history).</td></tr>
+          <tr><td>LMP (Late Move Pruning)</td><td><code>lmp = 2, d &lt;= 3</code></td><td>At shallow non-PV nodes, stop searching late quiet moves once a non-losing move exists.</td></tr>
+          <tr><td>RFP (Reverse Futility)</td><td><code>rfp = 797, d &lt;= 6</code></td><td>At quiet non-PV nodes, if static eval ≥ <code>beta + margin * depth</code> (tighter when <code>impr</code>), cut immediately.</td></tr>
+          <tr><td>Razoring &amp; Futility</td><td><code>razor = 1440</code>, <code>fp = 1321</code></td><td>When static eval is far below <code>alpha</code> at shallow depths, drop to qsearch or skip quiet moves.</td></tr>
+          <tr><td>IIR</td><td><code>iir = 4</code></td><td>When a node at depth ≥ 4 has no TT move, reduce depth by 1 to avoid wasting work on an unguided search.</td></tr>
+          <tr><td>Quiescence search</td><td><code>qdepth = 5, qtt = true</code></td><td>At depth 0, resolves immediate wins, 4-blocks, and captures (with TT caching) to prevent the horizon effect.</td></tr>
+          <tr><td>Lazy SMP</td><td>4–8 threads</td><td>Worker threads search the same root with slightly varied depths/ordering and share the lock-free TT.</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section id="section-5">
+      <h2>5. The heuristic &amp; the Myth neural networks <a href="#section-5" class="heading-anchor">¶</a></h2>
+      <p>The search is identical whether you use the handcrafted heuristic or the neural evaluator — you can switch between them live in the start menu.</p>
+
+      <p><strong>Handcrafted evaluation (<code>evaluate_hand</code>).</strong> Toggle <b>Kitsune</b> off in the menu to demonstrate the pure classical heuristic:</p>
+      <pre><code>eval = eval_sum[me] - eval_sum[opp]
+     + cap_w[caps[me]] - cap_w[caps[opp]]
+     + 1.5 * cap_threat[caps[me]] * avail_caps[me] - cap_threat[caps[opp]] * avail_caps[opp]
+     + tempo + (tempo_f4 if me has an open-four move)</code></pre>
+      <p><code>eval_sum[p]</code> is the sum over all empty cells of each cell's 4 directional pattern weights plus its <code>P4</code> combo bonus — maintained incrementally in <code>Board::make</code>/<code>unmake</code>, so evaluating a leaf is O(1). All weights (<code>pat</code>, <code>p4</code>, <code>cap_w</code>, <code>cap_threat</code>, <code>tempo</code>) were fitted with Texel tuning (<code>./Gomoku --tune</code>) on self-play games, and search thresholds were tuned with SPSA (<code>tools/spsa/spsa.py</code>).</p>
+
+      <p><strong>The Myth neural networks (bonus).</strong> Three compact models are embedded directly in the binary (12 MB total, offline); three larger models live on the public GitHub release <code>v0.6-r5-r6-nets</code>:</p>
+      <table>
+        <thead><tr><th>Model</th><th>File &amp; Size</th><th>Role</th><th>How it works</th></tr></thead>
+        <tbody>
+          <tr><td><b>Spark</b></td><td><code>nets/policy.bin</code> (129 KB, embedded)</td><td>Move ordering (<code>pol = 160</code>, always on)</td><td><code>GPL1</code> softmax regression lookup tables on existing board keys, P4 pairs, and capture features. 36% top-1 accuracy, <b>+38 Elo</b> timed.</td></tr>
+          <tr><td><b>Kitsune</b></td><td><code>nets/small-nn.bin</code> (847 KB, embedded)</td><td>Leaf evaluator (<code>nn = 1</code>, default in GUI)</td><td><code>GMN4</code> NNUE-style network (D=32, H=64, 3×3 region pooling K=16) distilled from transformers. Accumulators update incrementally on stone placement (AVX-512/AVX2/portable). <b>+70 Elo</b> over handcrafted.</td></tr>
+          <tr><td><b>Tengu</b></td><td><code>nets/transformer.bin</code> (11 MB, embedded)</td><td>Optional root guide (<code>tf = 3000</code>)</td><td><code>GMT1</code> policy/value transformer trained on 2.5M self-play positions (62.5% top-1). Runs once at the root to boost move ordering.</td></tr>
+          <tr><td><b>Raijin</b></td><td><code>nn-gmn7-d64-k32-h128.bin</code> (109 MB, release)</td><td>Stronger drop-in eval (<code>GOMOKU_NN=...</code>)</td><td><code>GMN7</code> (11-cell Rapfi-style baked MappingNet, D=64, K=32, H=128). <b>+33 ±18 Elo</b> over Kitsune timed.</td></tr>
+          <tr><td><b>Fujin</b></td><td><code>nn-gmn7-gen2-d64-k32-h128.bin</code> (109 MB, release)</td><td>Gen-2 <code>GMN7</code> (release)</td><td>Distilled from Kami on 9.4M quiet positions (+41 ±17 Elo vs Kitsune; Raijin beat it +21 Elo head-to-head).</td></tr>
+          <tr><td><b>Kami</b></td><td><code>tf62m-best.pt</code> (236 MB, release)</td><td>Teacher transformer (PyTorch)</td><td>61.64M-parameter <code>NetV2</code> (18L, d=512, 16h) trained on 401k games (67.1% top-1); used to distil Fujin and opt-in via <code>tf_server.py</code>.</td></tr>
+        </tbody>
+      </table>
+      <p>Every change was validated with paired A/B matches (<code>./Gomoku --arena --book books/balanced.txt</code>, each opening played twice with colours swapped) and against 6 other 42 Gomoku repos using our own rules referee (<code>./Gomoku --referee</code> + <code>--pbrain</code>).</p>
+    </section>
+
+    <section id="section-6">
+      <h2>6. The GUI architecture (`src/gui/`) <a href="#section-6" class="heading-anchor">¶</a></h2>
+      <p>The desktop app is built with GPUI Kit and splits cleanly into a pure state machine, a background AI thread, and thin view code:</p>
+      <ul>
+        <li><b>Pure controller (<code>src/gui/game.rs</code>):</b> <code>Game</code> owns the <code>Board</code>, turn/opening phase, move validation, undo history, capture flash, notices, and AI timers. It talks to the engine through a trait (<code>AiPort</code>), so 25+ controller unit tests run instantaneously with a <code>FakePort</code> — no GPUI window needed.</li>
+        <li><b>Persistent AI worker (<code>src/gui/ai.rs</code>):</b> <code>AiWorker</code> spawns one long-lived <code>gomoku-ai</code> thread that owns a single <code>Searcher</code>, keeping the transposition table warm from move to move. Every request gets a monotonically increasing <code>generation</code> ID; cancelling sets <code>wanted = 0</code> and flips the searcher's <code>AtomicBool</code> abort flag so stale results are always dropped and undo/restart never race with an in-flight search. Panics are caught with <code>catch_unwind</code> so the GUI never crashes.</li>
+        <li><b>Rendering &amp; overlays (<code>board_view.rs</code>, <code>game_view.rs</code>, <code>panel.rs</code>, <code>menu.rs</code>):</b> A 25 ms frame ticker drains worker events (streaming live depth/score/PV per iteration!) and drives capture-fade animations. Keyboard shortcuts: <span class="kbd">H</span> suggest move, <span class="kbd">U</span> undo, <span class="kbd">N</span> new game, <span class="kbd">1</span> top-5 candidates, <span class="kbd">2</span> principal variation, <span class="kbd">3</span> threat heatmap, <span class="kbd">Space</span> pause AI vs AI, <span class="kbd">T</span> light/dark theme, <span class="kbd">Esc</span> menu.</li>
+      </ul>
+    </section>
+
+    <section id="section-7">
+      <h2>7. Live evaluation demo checklist <a href="#section-7" class="heading-anchor">¶</a></h2>
+      <p>Run through this 4-minute script during the defense to hit every single rubric item without fumbling:</p>
+      <ol>
+        <li><b>Build &amp; tests:</b> Run <code>make</code>, then <code>make</code> again (shows no relink), then <code>make test</code> (74/74 pass), then <code>./Gomoku --bench --p threads=4,nn=1</code> (depth 12 in ~350 ms).</li>
+        <li><b>Hotseat rules showcase:</b> Launch <code>./Gomoku</code> → choose <b>Hotseat</b> → Start:
+          <ul>
+            <li><i>Capture:</i> Black <code>A19</code>, White <code>B19</code>, Black <code>F14</code>, White <code>C19</code>, Black <code>D19</code> → pair flashes &amp; disappears, capture counter hits 1/5.</li>
+            <li><i>Safe self-flank:</i> Play a stone into an opponent's <code>X O _ X</code> gap → nothing is captured.</li>
+            <li><i>Forbidden double-three:</i> Build two intersecting open twos for Black and hover the intersection → red forbidden cursor, click shows error notice.</li>
+            <li><i>Four-three &amp; capture-double-three:</i> Mention (or show) that 4+3 is legal and capturing cancels the double-three ban.</li>
+            <li><i>Endgame capture (pending 5):</i> Build a 5-in-a-row where one stone sits in a capturable pair → yellow warning banner <i>"Black has five — White must break it by capture!"</i>; capture it to continue, or undo and play elsewhere to see Black win.</li>
+            <li><i>Hint in Hotseat:</i> Press <span class="kbd">H</span> → AI computes and highlights the suggested move without playing it.</li>
+          </ul>
+        </li>
+        <li><b>Human vs AI &amp; overlays:</b> Press <span class="kbd">Esc</span> → <b>Human vs AI</b> (450 ms) → play 4–5 moves. Point out the <b>AI timer</b> (last / avg / max ms), <b>iteration table</b> (depth 10–13+), and press <span class="kbd">1</span> <span class="kbd">2</span> <span class="kbd">3</span> to toggle candidates, PV, and threat heatmap.</li>
+        <li><b>Handcrafted vs Neural &amp; Bonuses:</b> Back to menu → show toggling <b>Learned evaluation (Kitsune)</b> off for pure handcrafted Min-Max, plus <b>Pro / Swap / Swap2</b> openings and <b>AI vs AI</b>.</li>
+      </ol>
+    </section>
+
+    <section id="section-8">
+      <h2>8. Rapid-fire evaluator Q&amp;A <a href="#section-8" class="heading-anchor">¶</a></h2>
+      <div class="qa">
+        <details>
+          <summary>Why Negamax instead of standard Min-Max?</summary>
+          <p>Mathematically identical — Gomoku is zero-sum, so minimizing the opponent's score is the same as maximizing the negation of their score (<code>max(-negamax(child))</code>). It cuts the search code in half and avoids subtle sign bugs between max and min levels.</p>
+        </details>
+        <details>
+          <summary>How do you guarantee the AI stays under 500 ms on average?</summary>
+          <p>Iterative deepening with an <code>AtomicBool</code> abort flag checked periodically in the search. The GUI caps <code>time_ms</code> at 480 ms (default 450 ms) and stops starting new iterations once <code>id_cut = 42%</code> of the budget is spent after depth 10. In practice it averages ~270–350 ms at depth 12.</p>
+        </details>
+        <details>
+          <summary>Why not MCTS (Monte Carlo Tree Search)?</summary>
+          <p>The 42 subject explicitly asks for Min-Max / Alpha-Beta (and depth ≥ 10). Alpha-beta with threat-based move generation also excels at sharp tactical Gomoku lines (forced fours, capture threats, breakable fives) where random rollouts miss single-move refutations.</p>
+        </details>
+        <details>
+          <summary>Isn't a neural network "cheating" the heuristic requirement?</summary>
+          <p>No — the search is 100% alpha-beta Min-Max either way, and the project includes a full handcrafted, Texel-tuned heuristic (<code>evaluate_hand</code>) that already reaches depth 12+ and beats 5 of 6 other 42 repos. Kitsune (<code>GMN4</code>) and Tengu are clearly labelled as optional bonuses in the start menu and can be toggled off with one click.</p>
+        </details>
+        <details>
+          <summary>Why is a 4-3 move allowed when double-three is forbidden?</summary>
+          <p>The subject defines a free three as "an alignment of three stones" that can become an open four in one move. A broken four (<code>XXX.X</code>) already has four stones — it's a four, not a three — so <code>is_free_three</code> requires the line's pattern to be strictly weaker than <code>B4</code>.</p>
+        </details>
+        <details>
+          <summary>What is the horizon effect, and how do you handle it?</summary>
+          <p>If search stops at depth 0 right before the opponent completes a five or captures a pair, the static heuristic misjudges the position. <code>qsearch</code> extends depth 0 through immediate wins, forced four-defences, and captures (up to <code>qdepth = 5</code>, cached in the TT) until the position is tactically quiet.</p>
+        </details>
+        <details>
+          <summary>What if two different boards have the same 64-bit Zobrist hash?</summary>
+          <p>By the birthday paradox, a 64-bit collision across ~2M nodes per search has probability <code>(2×10^6)^2 / 2^65 ≈ 10^-7</code>. Even if one occurs, every TT move is checked for legality on the real board before playing, so it can never cause an illegal move or crash.</p>
+        </details>
+        <details>
+          <summary>How do you prevent UI freezes or race conditions when clicking Undo while the AI is thinking?</summary>
+          <p>The AI runs on a dedicated worker thread. Each search gets a unique <code>generation</code> ID. Clicking Undo calls <code>cancel()</code>, which sets <code>wanted = 0</code> and raises the <code>AtomicBool</code> abort flag. Even if a result was already in flight in the channel, <code>Game::on_result</code> compares generation IDs and drops it.</p>
+        </details>
+      </div>
+    </section>
+  </main>
+
+  <aside id="dict" aria-label="Dictionary">
+    <div class="t">Dictionary</div>
+    <input id="q" type="search" placeholder="Search a term…" aria-label="Search the dictionary">
+    <div id="entry"><p class="empty">Click any underlined word in the text, or pick one below, for a plain explanation (with a diagram where it helps).</p></div>
+    <div class="t">All terms</div>
+    <div id="list"></div>
+  </aside>
+</div>
+<button id="dict-toggle">Dictionary</button>
+
+<script>
+const D = {
+  // Rules & Board
+  padded:{name:"27×27 padded array",kind:"board representation • src/board.rs",match:["27×27","padded array","PAD = 4"],fig:"padded",
+    body:`<p>The 19×19 playable board sits inside a <code>27 × 27</code> flat array with 4 <code>WALL</code> cells on every edge (<code>PAD = 4</code>).</p>
+    <p>Because line patterns only ever inspect ±4 cells along an axis, every lookup is guaranteed in-bounds with <b>zero branches</b>. Coordinates convert via <code>pos(x, y) = (y + 4) * 27 + (x + 4)</code>.</p>`,
+    see:["linekey","makeunmake","patterns"]},
+  linekey:{name:"16-bit line key",kind:"board representation • src/pattern.rs",match:["line keys?","65,536"],fig:"padded",
+    body:`<p>Every empty cell stores four <code>u16</code> keys (H, V, D1, D2): the 4 cells on the left and 4 cells on the right, 2 bits per cell (<code>00</code> empty, <code>01</code> black, <code>10</code> white, <code>11</code> wall) = 16 bits = <b>65,536 possible lines</b>.</p>
+    <p>At startup, <code>pattern::tables()</code> precomputes the exact pattern and <code>is_free_three</code> flag for all 65,536 keys, turning complex pattern matching into O(1) array lookups.</p>`,
+    see:["patterns","doublethree","padded"]},
+  patterns:{name:"Line patterns (F5..B1)",kind:"pattern table • src/pattern.rs",match:["pattern","patterns","F5","F4","B4","F3","B3"],
+    body:`<p>What playing an empty cell would create along one axis:</p>
+    <p><b>F5</b>: 5+ in a row (win) · <b>F4</b>: open four (≥2 cells complete 5) · <b>B4</b>: blocked/broken four (1 cell completes 5) · <b>F3</b>: open three (1 move makes F4) · <b>B3</b>: closed three (1 move makes B4) · <b>F2/B2, F1/B1</b>: twos and ones.</p>`,
+    see:["linekey","p4","doublethree"]},
+  p4:{name:"P4 combined code",kind:"board representation • src/board.rs",match:["P4","pat_packed"],cs:true,
+    body:`<p>Combines a cell's 4 directional patterns into one threat class: <code>NONE</code>, <code>F2</code>, <code>B3</code>, <code>F2X2</code>, <code>B3+</code>, <code>F3</code>, <code>F3+</code>, <code>F3X2</code> (double three), <code>B4</code>, <code>B4+</code>, <code>B4F3</code> (winning fork), <code>F4</code>, <code>FIVE</code>.</p>
+    <p>Used for instant threat counts (<code>p4count</code>), bitset updates (<code>four_set</code>, <code>five_set</code>), move ordering, and the heatmap overlay.</p>`,
+    see:["patterns","genmoves","handeval"]},
+  capture:{name:"Pente capture",kind:"rules • src/board.rs",match:["captures?","Pente","flanks","SWAR"],fig:"capture",
+    body:`<p>Playing <code>X</code> to flank exactly two opponent stones (<code>X O O X</code>) in any of the 8 directions removes both <code>O</code> stones and scores 1 captured pair. <b>5 pairs (10 stones) win immediately.</b></p>
+    <p>Moving <i>into</i> <code>X O _ X</code> is safe (no suicide). Detection uses SWAR 64-bit bit-twiddling across all 4 axes at once.</p>`,
+    see:["pending","doublethree"]},
+  pending:{name:"Endgame capture (pending five)",kind:"rules • src/board.rs",match:["pending","five_breakable","endgame-capture","endgame capture"],fig:"capture",
+    body:`<p>A 5-in-a-row only wins immediately if the opponent cannot break it on the next move. <code>five_breakable</code> tries every opponent capture: if any capture breaks the five or reaches 5 captured pairs, <code>Board::pending</code> is set to <code>player + 1</code>.</p>
+    <p>The opponent must answer with such a capture; if the five still stands after their move, it wins. <code>pending</code> is included in the Zobrist hash so TT entries stay sound.</p>`,
+    see:["capture","zobrist","genmoves"]},
+  doublethree:{name:"Forbidden double-three",kind:"rules • src/pattern.rs",match:["double-threes?","double three","free threes?","is_double_three","is_free_three"],fig:"doublethree",
+    body:`<p>A move that simultaneously creates <b>≥ 2 free threes</b> is forbidden — unless it makes a capture (<code>!captures_at</code>).</p>
+    <p>A free three is an alignment of 3 stones that can become an open four (<code>.XXXX.</code>) in one move (e.g. <code>.XXX.</code>, <code>.X.XX.</code>, <code>.XX.X.</code>). Precomputed for all 65,536 line keys, so the check is 4 table lookups.</p>`,
+    see:["fourthree","linekey","capture"]},
+  fourthree:{name:"Four-three (legal)",kind:"rules • src/pattern.rs",match:["four-three","4-3","4\\+3"],fig:"doublethree",
+    body:`<p>A move creating a broken/closed four (e.g. <code>XXX.X</code>) and a free three at the same time. Because the four already has 4 stones (pattern ≥ <code>B4</code>), it is <b>not</b> counted as a free three — so four-three is legal (and usually winning!).</p>`,
+    see:["doublethree","patterns"]},
+  openings:{name:"Pro, Long Pro, Swap, Swap2",kind:"bonus rules • src/gui/game.rs",match:["Pro","Long Pro","Swap2","Swap","balanced_stone"],cs:true,
+    body:`<p>Tournament opening rules that neutralize Black's first-move advantage:</p>
+    <p><b>Pro / Long Pro</b>: Black's 1st stone on centre, 2nd stone at King distance ≥ 3 (or ≥ 4).<br>
+    <b>Swap</b>: Opener places 3 stones (B, W, B); other player picks Black or White.<br>
+    <b>Swap2</b>: Second player can also place 2 more stones and hand the colour choice back.</p>`,
+    see:["gamecontroller"]},
+  makeunmake:{name:"Incremental make / unmake",kind:"performance • src/board.rs",match:["make/unmake","unmake","Undo"],fig:"padded",
+    body:`<p>Instead of copying the board at every search node, <code>Board::make</code> mutates in place (updating only the 32 cells along the 4 axes) and logs old values onto flat undo stacks. <code>Board::unmake</code> pops them back in reverse order with zero heap allocations.</p>`,
+    see:["padded","linekey"]},
+
+  // Search
+  minmax:{name:"Min-Max",kind:"search • src/search.rs",match:["Min-Max","Minimax"],
+    body:`<p>Builds a tree of future moves: at our turns we pick the <b>maximum</b> child score, at the opponent's turns we assume they pick the <b>minimum</b>. Exact terminal wins/losses back up from the rules; at depth 0, a heuristic scores the leaf.</p>`,
+    see:["negamax","alphabeta"]},
+  negamax:{name:"Negamax",kind:"search • src/search.rs",match:["Negamax","negamax"],
+    body:`<p>Min-Max written once for zero-sum games: scores are always from the side to move's view, so <code>score(node) = max(-negamax(child, depth-1, -beta, -alpha))</code>. Identical tree to Min-Max, half the code.</p>`,
+    see:["minmax","alphabeta","matedist"]},
+  alphabeta:{name:"Alpha-Beta pruning",kind:"search • src/search.rs",match:["alpha-beta","Alpha-Beta","cut off","cutoff"],fig:"alphabeta",
+    body:`<p>Carries a window <code>[alpha, beta]</code>: <code>alpha</code> is our guaranteed floor, <code>beta</code> is the opponent's ceiling. When a move scores <code>&gt;= beta</code>, the opponent will never allow this line, so the remaining siblings are pruned.</p>
+    <p>With good move ordering, alpha-beta searches roughly <code>O(b^(d/2))</code> nodes instead of <code>O(b^d)</code> — doubling the reachable depth.</p>`,
+    see:["negamax","pvs","genmoves"]},
+  id:{name:"Iterative deepening",kind:"search • src/search.rs",match:["iterative deepening","id_cut","min_depth","hard_ms"],
+    body:`<p>Searches depth 1, then 2, then 3, … until time runs out. The overhead of earlier depths is tiny (exponential growth), and each iteration warms the TT and orders the root for the next depth — plus you always have a valid best move when the clock expires.</p>`,
+    see:["tt","aspiration"]},
+  tt:{name:"Transposition table (TT)",kind:"search • src/search.rs",match:["transposition table","TT","tt_move","tteval"],
+    body:`<p>A fixed-size lock-free hash table (<code>2^22</code> entries ≈ 64 MB) shared across Lazy SMP threads. Caches <code>(hash, best_move, score, depth, bound, static_eval)</code> so transpositions (same board via different move orders) aren't re-searched, and failed-high moves are tried first on the next iteration.</p>`,
+    see:["zobrist","lazysmp","id"]},
+  zobrist:{name:"Zobrist hashing",kind:"search • src/board.rs",match:["Zobrist"],
+    body:`<p>Assigns a random 64-bit constant to every <code>(player, cell)</code>, <code>(player, capture_count)</code>, <code>side</code>, and <code>pending</code> state, XORed together. Placing or removing a stone updates the hash in one XOR operation, and unmaking is the exact same XOR.</p>`,
+    see:["tt","pending"]},
+  pvs:{name:"Principal Variation Search (PVS)",kind:"search • src/search.rs",match:["PVS","Principal Variation Search","null window"],
+    body:`<p>Assumes the first move (best ordered) is the best. Searches move 0 with full <code>[alpha, beta]</code>, then searches moves 1..N with a zero-width window <code>[alpha, alpha + 1]</code> just to prove they fail low. Only if one beats <code>alpha</code> is it re-searched with the full window.</p>`,
+    see:["alphabeta","aspiration"]},
+  aspiration:{name:"Aspiration windows",kind:"search • src/search.rs",match:["aspiration windows?","asp ="],
+    body:`<p>From depth 4, the root starts with a narrow window <code>[prev - 424, prev + 424]</code> around the previous depth's score instead of <code>[-INF, +INF]</code>. That causes more cutoffs; if the true score falls outside, the window widens and re-searches.</p>`,
+    see:["pvs","id"]},
+  genmoves:{name:"Threat-based move generation",kind:"search • src/search.rs",match:["gen_moves","Threat-based move generation","Defend4","Defend3"],fig:"genmoves",
+    body:`<p>The main reason the engine hits depth 12+ on a 19×19 board. Restricts candidates to distance ≤ 2 from stones, then narrows by tactical urgency: Win → Break pending 5 → Defend 4 → Defend open 3 → Normal beam (top <b>30</b> at root, top <b>18</b> deeper).</p>`,
+    see:["p4","spark","extn"]},
+  qsearch:{name:"Quiescence search",kind:"search • src/search.rs",match:["qsearch","Quiescence search","qtt"],
+    body:`<p>At depth 0, instead of trusting the static heuristic mid-fight, <code>qsearch</code> resolves immediate wins, forced four-defences, and captures (up to <code>qdepth = 5</code>, with its own TT caching <code>qtt = true</code>). Eliminates the horizon effect.</p>`,
+    see:["horizon","tt"]},
+  horizon:{name:"Horizon effect",kind:"search theory",match:["horizon effect"],
+    body:`<p>A classic search bug where a fixed-depth search stops right before a catastrophic capture or five-in-a-row, making a lost position look fine — or plays pointless delaying moves to push the loss past depth 0. Solved by <code>qsearch</code> and forced-defence extensions.</p>`,
+    see:["qsearch","extn"]},
+  lmr:{name:"LMR (Late Move Reductions)",kind:"pruning • src/search.rs",match:["LMR","Late Move Reductions","lmr2"],
+    body:`<p>Quiet moves late in the ordered list rarely beat <code>alpha</code>, so we search them shallower first (reduction scales logarithmically with depth and move index, adjusted by history score). If a reduced move unexpectedly beats <code>alpha</code>, it is re-searched at full depth.</p>`,
+    see:["lmp","killers"]},
+  lmp:{name:"LMP (Late Move Pruning)",kind:"pruning • src/search.rs",match:["LMP","Late Move Pruning"],
+    body:`<p>At shallow non-PV quiet nodes (<code>depth &lt;= 3</code>), once at least <code>2 + depth</code> moves have been searched and we already have a non-losing move, stop searching remaining quiet moves altogether.</p>`,
+    see:["lmr","rfp"]},
+  rfp:{name:"RFP (Reverse Futility Pruning)",kind:"pruning • src/search.rs",match:["RFP","Reverse Futility"],
+    body:`<p>Also called static null-move pruning. At a quiet non-PV node (<code>depth &lt;= 6</code>), if static eval is already ≥ <code>beta + 797 * depth</code> (discounted when the <code>impr</code> trend is positive), assume it will fail high and return immediately.</p>`,
+    see:["razor","futility"]},
+  razor:{name:"Razoring",kind:"pruning • src/search.rs",match:["Razoring","razor"],
+    body:`<p>At shallow non-PV quiet nodes (depth 1–2) where we have no open-four/four-three threat, if static eval is way below <code>alpha - 1440 * depth</code>, drop straight into <code>qsearch</code> and return if it still fails low.</p>`,
+    see:["rfp","qsearch"]},
+  futility:{name:"Futility pruning",kind:"pruning • src/search.rs",match:["Futility","fp ="],
+    body:`<p>Move-level pruning at shallow quiet non-PV nodes (depth 1–2): if <code>eval + 1321 * depth &lt;= alpha</code> and we already have a non-losing move, skip remaining quiet moves.</p>`,
+    see:["rfp","lmp"]},
+  extn:{name:"Forced-defence extension",kind:"search • src/search.rs",match:["Forced-defence extension","extn"],
+    body:`<p>When a node is forced (<code>Defend4</code> or <code>Break</code>) and has at most <code>extn = 5</code> replies, searching it doesn't consume depth (+1 ply extension). Lets the engine see long forced win/capture sequences well past nominal depth (seldepth 25+).</p>`,
+    see:["genmoves","horizon"]},
+  killers:{name:"Killers & history heuristic",kind:"move ordering • src/search.rs",match:["killer moves","history heuristic","hmal"],
+    body:`<p><b>Killers</b> remember quiet moves that caused a beta cutoff at the same ply in sibling branches. <b>History</b> (with gravity/malus, <code>hmal</code>) rewards quiet moves that cause cutoffs and penalizes quiet moves tried before a cutoff, guiding both ordering and LMR.</p>`,
+    see:["lmr","spark"]},
+  lazysmp:{name:"Lazy SMP",kind:"parallelism • src/search.rs",match:["Lazy SMP"],
+    body:`<p>Simple, scalable multi-threading: 4–8 worker threads all search from the root simultaneously and share the lock-free transposition table. Slight depth/ordering variations make them explore complementary subtrees, boosting both speed and tactical reliability.</p>`,
+    see:["tt"]},
+  matedist:{name:"Mate-distance scores",kind:"search • src/search.rs",match:["MATE - ply","faster wins"],
+    body:`<p>Wins are scored <code>+(1_000_000 - ply)</code> and losses <code>-(1_000_000 - ply)</code>. That guarantees the AI takes a win in 1 over a win in 5, and fights as long as possible when losing. Scores are adjusted to/from root ply when stored in the TT.</p>`,
+    see:["negamax","tt"]},
+
+  // Eval & Models
+  handeval:{name:"Handcrafted evaluation",kind:"evaluation • src/search.rs",match:["evaluate_hand","eval_sum","handcrafted"],fig:"eval",
+    body:`<p>Classical static heuristic: <code>Σ value(me) - Σ value(opp) + captures + cap_threats + tempo</code>. Cell values are kept up to date incrementally in <code>eval_sum</code>, so leaf evaluation is O(1). Toggle Kitsune OFF in the GUI menu to demo it.</p>`,
+    see:["texel","kitsune","p4"]},
+  texel:{name:"Texel tuning",kind:"tuning • src/tune.rs",match:["Texel tuning","--tune"],
+    body:`<p>Optimizes handcrafted evaluation weights by minimizing logistic cross-entropy loss between <code>sigmoid(eval)</code> and actual game outcomes across thousands of self-play positions (<code>./Gomoku --tune</code>).</p>`,
+    see:["handeval","spsa","arena"]},
+  spsa:{name:"SPSA tuning",kind:"tuning • tools/spsa/spsa.py",match:["SPSA"],
+    body:`<p>Simultaneous Perturbation Stochastic Approximation: tunes search parameters (<code>rfp</code>, <code>lmp</code>, <code>lmr2</code>, <code>extn</code>, etc.) by perturbing all parameters at once and playing A/B matches to estimate the Elo gradient. Gained +47 Elo timed.</p>`,
+    see:["texel","arena"]},
+  spark:{name:"Spark (policy.bin)",kind:"myth model • src/policy.rs",match:["Spark","GPL1","pol = 160"],fig:"models",
+    body:`<p><b>129 KB embedded</b> linear softmax policy (<code>GPL1</code>) using lookup tables on the board's existing 16-bit line keys, P4 pairs, and capture features. Trained on 2.24M round-6 positions (36% top-1). Adds <code>pol = 160</code> ordering points per nat: <b>+38 Elo</b> timed.</p>`,
+    see:["genmoves","kitsune","tengu"]},
+  kitsune:{name:"Kitsune (small-nn.bin)",kind:"myth model • src/nn.rs",match:["Kitsune","GMN4","small-nn"],fig:"eval",
+    body:`<p><b>847 KB embedded</b> NNUE-style evaluator (<code>GMN4</code>: D=32, H=64, 3×3 region pooling K=16), distilled from transformers on 2.47M quiet positions. Its accumulators update incrementally when stones are placed/removed (with AVX-512 / AVX2 / portable SIMD). On by default in the GUI; <b>+70 Elo</b> over handcrafted.</p>`,
+    see:["raijin","handeval","spark"]},
+  tengu:{name:"Tengu (transformer.bin)",kind:"myth model • src/tf.rs",match:["Tengu","GMT1"],fig:"models",
+    body:`<p><b>11 MB embedded</b> policy/value transformer (<code>GMT1</code>) trained on 2.5M self-play positions (62.5% top-1 policy). Optional toggle in the GUI: runs once at the root to add a policy prior to root move ordering.</p>`,
+    see:["kitsune","kami","spark"]},
+  raijin:{name:"Raijin (GMN7 champion)",kind:"myth model • GitHub Release",match:["Raijin","GMN7"],fig:"models",
+    body:`<p><b>109 MB</b> optional evaluator (<code>nn-gmn7-d64-k32-h128.bin</code>) on the public <code>v0.6-r5-r6-nets</code> release. 11-cell Rapfi-style baked MappingNet (D=64, K=32, H=128). Beats Kitsune by <b>+33 ±18 Elo</b> timed; load with <code>GOMOKU_NN=/path/to/file ./Gomoku</code>.</p>`,
+    see:["kitsune","fujin","kami"]},
+  fujin:{name:"Fujin (GMN7 Gen-2)",kind:"myth model • GitHub Release",match:["Fujin"],fig:"models",
+    body:`<p><b>109 MB</b> Gen-2 <code>GMN7</code> evaluator (<code>nn-gmn7-gen2-d64-k32-h128.bin</code>) on GitHub Releases, distilled from Kami on 9.4M quiet positions (+41 ±17 Elo vs Kitsune).</p>`,
+    see:["raijin","kami"]},
+  kami:{name:"Kami (62M NetV2)",kind:"myth model • GitHub Release",match:["Kami","NetV2"],fig:"models",
+    body:`<p><b>236 MB</b> PyTorch teacher transformer (<code>tf62m-best.pt</code>, 61.64M params, 18 layers, d=512) trained on 401k self-play games (67.1% top-1 policy). Used to label 9.4M positions for distilling Fujin.</p>`,
+    see:["fujin","tengu"]},
+  arena:{name:"Paired A/B Arena & Ladder",kind:"testing • src/cli.rs, src/referee.rs",match:["--arena","--referee","--pbrain","Elo ladder"],
+    body:`<p><code>--arena</code> pits two parameter sets against each other from <code>books/balanced.txt</code>, playing every opening twice with colours swapped to cancel first-move bias. <code>--referee</code> + <code>--pbrain</code> (Gomocup protocol) ran a 580-game Elo ladder against 6 other 42 Gomoku repos.</p>`,
+    see:["spsa","texel"]},
+
+  // GUI & Engineering
+  gamecontroller:{name:"Pure Game controller",kind:"GUI • src/gui/game.rs",match:["Game controller","AiPort","FakePort"],fig:"gui",
+    body:`<p>All game logic (turns, openings, move validation, undo, hints, capture flashes, timers) lives in <code>Game</code> with zero GPUI dependency. Talking to the AI through the <code>AiPort</code> trait makes the whole state machine unit-testable in milliseconds.</p>`,
+    see:["aiworker","generation","openings"]},
+  aiworker:{name:"AiWorker thread",kind:"GUI • src/gui/ai.rs",match:["AiWorker","gomoku-ai","catch_unwind"],fig:"gui",
+    body:`<p>One persistent background thread owning a single <code>Searcher</code>, so the transposition table stays warm across moves. Receives <code>SearchRequest</code>s over an mpsc channel, streams <code>IterInfo</code> progress back to the UI ticker, and wraps searches in <code>catch_unwind</code>.</p>`,
+    see:["generation","gamecontroller","tt"]},
+  generation:{name:"Generation IDs & abort",kind:"concurrency • src/gui/ai.rs",match:["generation","AtomicBool"],fig:"gui",
+    body:`<p>Every search request carries a fresh atomic <code>generation</code> counter. Cancelling (on Undo, New Game, or playing during a hint) sets <code>wanted = 0</code> and raises <code>abort = true</code>. Both worker and UI drop any event whose generation doesn't match.</p>`,
+    see:["aiworker","gamecontroller"]},
+};
+
+// ---- inline SVG diagrams ---------------------------------------------------------------------------------------
+function box(x,y,w,h,t,hl,sub){return `<rect class="${hl?'hl':'box'}" x="${x}" y="${y}" width="${w}" height="${h}" rx="6"/>`+
+  `<text x="${x+w/2}" y="${y+h/2+(sub?-2:4)}" text-anchor="middle" font-size="11.5" ${hl?'font-weight="600"':''}>${t}</text>`+
+  (sub?`<text class="sm" x="${x+w/2}" y="${y+h/2+11}" text-anchor="middle">${sub}</text>`:'')}
+function arrow(x1,y1,x2,y2,lab,hl){const id='a'+Math.random().toString(36).slice(2,7);
+  return `<defs><marker id="${id}" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0,0 L7,3.5 L0,7z" fill="currentColor"/></marker></defs>`+
+  `<line class="ln ${hl?'hl2':''}" x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" marker-end="url(#${id})" style="color:var(--${hl?'accent':'muted'})"/>`+
+  (lab?`<text class="sm" x="${(x1+x2)/2}" y="${(y1+y2)/2-5}" text-anchor="middle">${lab}</text>`:'')}
+
+const FIG = {
+  padded:()=>`<svg viewBox="0 0 340 190" role="img" aria-label="27x27 padded board">
+    <rect x="20" y="10" width="160" height="160" rx="6" class="box"/>
+    <text class="sm" x="100" y="24" text-anchor="middle">WALL border (PAD = 4)</text>
+    <rect x="44" y="34" width="112" height="112" rx="3" class="hl"/>
+    <text class="sm" x="100" y="48" text-anchor="middle">19×19 playable</text>
+    <line class="ln hl2" x1="68" y1="92" x2="132" y2="92"/>
+    <line class="ln hl2" x1="100" y1="60" x2="100" y2="124"/>
+    <line class="ln hl2" x1="77" y1="69" x2="123" y2="115"/>
+    <line class="ln hl2" x1="123" y1="69" x2="77" y2="115"/>
+    <circle cx="100" cy="92" r="5" fill="var(--accent)"/>
+    ${box(198,28,130,42,"32 cells updated",true,"±4 along 4 axes")}
+    ${box(198,84,130,42,"16-bit line key",false,"4+4 cells × 2 bits")}
+    ${box(198,140,130,34,"0 bounds checks",false,"WALL stops rays")}
+    <text class="sm" x="100" y="183" text-anchor="middle">27 × 27 flat array (729 bytes)</text></svg>`,
+
+  capture:()=>`<svg viewBox="0 0 340 185" role="img" aria-label="capture vs safe self-flank">
+    <text x="12" y="20" font-size="12" font-weight="600">Capture (removes O O):</text>
+    <circle cx="40" cy="44" r="11" fill="var(--fg)"/><circle cx="80" cy="44" r="11" class="box" stroke-width="1.6"/>
+    <circle cx="120" cy="44" r="11" class="box" stroke-width="1.6"/><circle cx="160" cy="44" r="11" fill="var(--accent)"/>
+    <text class="sm" x="160" y="68" text-anchor="middle">Black plays</text>
+    <line class="ln warn" x1="68" y1="32" x2="132" y2="56"/><line class="ln warn" x1="132" y1="32" x2="68" y2="56"/>
+    <text class="sm" x="260" y="48" text-anchor="middle">5 pairs (10 stones) = Win</text>
+    <line class="ln" x1="10" y1="84" x2="330" y2="84"/>
+    <text x="12" y="106" font-size="12" font-weight="600">Moving into flank (SAFE):</text>
+    <circle cx="40" cy="130" r="11" fill="var(--fg)"/><circle cx="80" cy="130" r="11" class="box" stroke-width="1.6"/>
+    <circle cx="120" cy="130" r="11" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="2"/>
+    <circle cx="160" cy="130" r="11" fill="var(--fg)"/>
+    <text class="sm" x="120" y="156" text-anchor="middle">White plays gap → safe!</text>
+    <text class="sm" x="260" y="134" text-anchor="middle">Pending 5: opponent gets</text>
+    <text class="sm" x="260" y="148" text-anchor="middle">1 turn to break by capture</text></svg>`,
+
+  doublethree:()=>`<svg viewBox="0 0 340 180" role="img" aria-label="double three vs four three">
+    <text x="12" y="20" font-size="12" font-weight="600">Free threes (can become .XXXX. in 1 move):</text>
+    <text x="16" y="42" font-family="var(--mono)" font-size="13">. X X X .    . X . X X .    . X X . X .</text>
+    <line class="ln" x1="10" y1="58" x2="330" y2="58"/>
+    ${box(12,70,100,52,"F3 + F3",false,"FORBIDDEN")}
+    ${box(122,70,100,52,"F3 + F3 + cap",true,"LEGAL (capture)")}
+    ${box(232,70,96,52,"B4 + F3",true,"LEGAL (4-3)")}
+    <text class="sm" x="170" y="146" text-anchor="middle">Checked in 4 table lookups (65,536-entry line table)</text>
+    <text class="sm" x="170" y="162" text-anchor="middle">Lines with pattern ≥ B4 (e.g. XXX.X) are NOT threes</text></svg>`,
+
+  alphabeta:()=>`<svg viewBox="0 0 340 190" role="img" aria-label="alpha-beta cutoff">
+    ${box(125,8,90,30,"Root (max)",true,"α = 50")}
+    ${box(25,70,90,30,"Child A",false,"returns 50")}
+    ${box(215,70,100,30,"Child B (min)",true,"β = 50")}
+    ${arrow(150,38,75,70,"",false)}${arrow(190,38,255,70,"",true)}
+    ${box(165,134,76,30,"B1 → 20",true,"≤ α: CUT!")}
+    ${box(255,134,72,30,"B2, B3…",false,"pruned")}
+    ${arrow(245,100,205,134,"",true)}
+    <line class="ln warn" x1="275" y1="100" x2="290" y2="134" stroke-dasharray="4 3"/>
+    <text class="sm" x="170" y="182" text-anchor="middle">Min already has 20 &lt; 50, so Max will never pick B</text></svg>`,
+
+  genmoves:()=>`<svg viewBox="0 0 340 225" role="img" aria-label="threat-based move generation">
+    ${box(20,8,300,32,"1. Win now (5 or 5th capture)",true,"only winning moves")}
+    ${box(20,48,300,32,"2. Break (opponent pending 5)",true,"only captures")}
+    ${box(20,88,300,32,"3. Defend4 (opponent 4)",false,"blocks / caps • extn=5")}
+    ${box(20,128,300,32,"4. Defend3 (opponent open 3)",false,"defences / our 4s / caps")}
+    ${box(20,168,300,34,"5. Normal (dist ≤ 2, ordered by Spark)",false,"beam: 30 root, 18 deeper")}
+    <text class="sm" x="170" y="218" text-anchor="middle">Priority tiers slash branching factor → depth 12 in &lt;400 ms</text></svg>`,
+
+  eval:()=>`<svg viewBox="0 0 340 190" role="img" aria-label="handcrafted vs kitsune eval">
+    ${box(10,12,150,50,"Handcrafted (nn=0)",false,"eval_sum + caps + tempo")}
+    ${box(180,12,150,50,"Kitsune (nn=1)",true,"GMN4 incremental NNUE")}
+    ${arrow(85,62,85,98,"O(1) leaf",false)}${arrow(255,62,255,98,"SIMD accum.",true)}
+    ${box(10,98,150,42,"Texel-tuned",false,"268 ms • depth 12.2")}
+    ${box(180,98,150,42,"+70 Elo stronger",true,"351 ms • depth 12.0")}
+    <text class="sm" x="170" y="166" text-anchor="middle">Same Alpha-Beta search either way</text>
+    <text class="sm" x="170" y="180" text-anchor="middle">Toggleable in the GUI start menu</text></svg>`,
+
+  models:()=>`<svg viewBox="0 0 340 195" role="img" aria-label="myth models">
+    <text x="14" y="18" font-size="11.5" font-weight="600">Embedded in ./Gomoku (offline, 12 MB):</text>
+    ${box(12,26,98,44,"Spark",true,"129 KB • ordering")}
+    ${box(121,26,98,44,"Kitsune",true,"847 KB • eval")}
+    ${box(230,26,98,44,"Tengu",false,"11 MB • root guide")}
+    <text x="14" y="96" font-size="11.5" font-weight="600">Optional on GitHub Releases (v0.6-r5-r6-nets):</text>
+    ${box(12,104,98,44,"Raijin",true,"109 MB • +33 Elo")}
+    ${box(121,104,98,44,"Fujin",false,"109 MB • Gen-2")}
+    ${box(230,104,98,44,"Kami",false,"236 MB • teacher")}
+    <text class="sm" x="170" y="172" text-anchor="middle">Override at runtime with GOMOKU_NN / GOMOKU_TF / GOMOKU_POL</text></svg>`,
+
+  gui:()=>`<svg viewBox="0 0 340 185" role="img" aria-label="GUI and AI worker architecture">
+    ${box(10,16,136,56,"UI Thread (GPUI)",false,"Game + 25 ms ticker")}
+    ${box(194,16,136,56,"AiWorker Thread",true,"persistent Searcher + TT")}
+    ${arrow(146,32,194,32,"req + gen",true)}${arrow(194,58,146,58,"Iter / Done",false)}
+    ${box(10,104,136,44,"Undo / New Game",false,"wanted=0, abort=true")}
+    ${box(194,104,136,44,"Stale results",false,"dropped by gen ID")}
+    ${arrow(78,72,78,104,"",false)}${arrow(262,72,262,104,"",false)}
+    <text class="sm" x="170" y="172" text-anchor="middle">UI never blocks; TT stays warm; panics caught via catch_unwind</text></svg>`
+};
+
+// ---- wiring ----------------------------------------------------------------------------------------------------
+const entry = document.getElementById('entry'), list = document.getElementById('list');
+let trail = [];
+function show(k, push){
+  const e = D[k]; if(!e) return;
+  if(push !== false && trail[trail.length-1] !== k) trail.push(k);
+  let h = (trail.length > 1 ? `<button class="back">← back</button>` : '')
+        + `<h3>${e.name}</h3><div class="kind">${e.kind}</div>${e.body}`;
+  if(e.fig && FIG[e.fig]) h += FIG[e.fig](k);
+  if(e.see) h += `<div class="where see">See also: ` + e.see.filter(s => D[s]).map(s => `<a data-k="${s}">${D[s].name}</a>`).join('') + `</div>`;
+  entry.innerHTML = h;
+  entry.querySelector('.back')?.addEventListener('click', () => { trail.pop(); show(trail[trail.length-1], false); });
+  document.querySelectorAll('.term.on,#list a.on').forEach(x => x.classList.remove('on'));
+  document.querySelectorAll(`.term[data-k="${k}"],#list a[data-k="${k}"]`).forEach(x => x.classList.add('on'));
+  document.getElementById('dict').classList.add('open');
+  document.getElementById('dict').scrollTop = 0;
+}
+document.addEventListener('click', ev => {
+  const a = ev.target.closest('[data-k]');
+  if(a){ ev.preventDefault(); show(a.dataset.k); }
+});
+
+const groups = {
+  "Rules & Board": ["padded","linekey","patterns","p4","capture","pending","doublethree","fourthree","openings","makeunmake"],
+  "Search": ["minmax","negamax","alphabeta","id","tt","zobrist","pvs","aspiration","genmoves","qsearch","horizon","lmr","lmp","rfp","razor","futility","extn","killers","lazysmp","matedist"],
+  "Eval & Myth Models": ["handeval","texel","spsa","spark","kitsune","tengu","raijin","fujin","kami","arena"],
+  "GUI & Concurrency": ["gamecontroller","aiworker","generation"]
+};
+function index(filter){
+  let h = '';
+  for(const [g, ks] of Object.entries(groups)){
+    const m = ks.filter(k => !filter || D[k].name.toLowerCase().includes(filter) || D[k].body.toLowerCase().includes(filter));
+    if(m.length) h += `<div class="g">${g}</div>` + m.map(k => `<a href="#" data-k="${k}">${D[k].name}</a>`).join('');
+  }
+  list.innerHTML = h || '<span style="color:var(--muted)">nothing</span>';
+}
+index('');
+document.getElementById('q').addEventListener('input', e => index(e.target.value.trim().toLowerCase()));
+
+// auto-underline first occurrence per section
+(function(){
+  const pats = [];
+  for(const [k, e] of Object.entries(D)) for(const m of e.match || []) pats.push({k, re:m, cs:!!e.cs, len:m.length});
+  pats.sort((a, b) => b.len - a.len);
+  const ci = new RegExp('\\b(' + pats.filter(p => !p.cs).map(p => p.re).join('|') + ')\\b', 'i');
+  const cs = new RegExp('(?<![\\w-])(' + pats.filter(p => p.cs).map(p => p.re).join('|') + ')(?![\\w-])');
+  const which = s => { for(const p of pats){ if(new RegExp('^(?:' + p.re + ')$', p.cs ? '' : 'i').test(s)) return p.k; } return null; };
+  const walker = document.createTreeWalker(document.querySelector('main'), NodeFilter.SHOW_TEXT, {
+    acceptNode: n => {
+      const p = n.parentElement;
+      if(!p || p.closest('pre,h1,h2,.heading-anchor,.term,a,summary')) return NodeFilter.FILTER_REJECT;
+      return n.nodeValue.trim() ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+    }
+  });
+  const nodes = []; while(walker.nextNode()) nodes.push(walker.currentNode);
+  const seen = new Map();
+  for(const n of nodes){
+    let t = n.nodeValue, frag = document.createDocumentFragment(), changed = false;
+    const sec = n.parentElement.closest('section,header') || document.body;
+    if(!seen.has(sec)) seen.set(sec, new Set());
+    const done = seen.get(sec);
+    while(t){
+      const a = t.match(ci), b = t.match(cs);
+      let m = a;
+      if(b && (!a || b.index < a.index || (b.index === a.index && b[0].length > a[0].length))) m = b;
+      if(!m) break;
+      const k = which(m[0]);
+      if(!k || done.has(k)){ frag.append(t.slice(0, m.index + m[0].length)); t = t.slice(m.index + m[0].length); continue; }
+      done.add(k);
+      frag.append(t.slice(0, m.index));
+      const btn = document.createElement('button');
+      btn.className = 'term'; btn.dataset.k = k; btn.textContent = m[0]; btn.title = D[k].name;
+      frag.append(btn);
+      t = t.slice(m.index + m[0].length);
+      changed = true;
+    }
+    if(changed){ frag.append(t); n.replaceWith(frag); }
+  }
+})();
+
+// build TOC + scroll spy
+(function(){
+  const toc = document.getElementById('toclinks'); let i = 0;
+  document.querySelectorAll('main section[id]').forEach(sec => {
+    const h = sec.querySelector('h2');
+    const a = document.createElement('a'); a.href = '#' + sec.id;
+    a.textContent = h.textContent.replace('\u00b6', '').trim();
+    toc.append(a);
+    sec.querySelectorAll(':scope > p > strong:first-child').forEach(st => {
+      const p = st.parentElement; if(p.firstChild !== st) return;
+      p.id = p.id || ('p' + (++i));
+      const s = document.createElement('a'); s.className = 'sub'; s.href = '#' + p.id;
+      s.textContent = st.textContent.replace(/[.:]$/, '');
+      toc.append(s);
+    });
+  });
+  const links = [...toc.querySelectorAll('a')], targets = links.map(l => document.querySelector(l.getAttribute('href')));
+  const bar = document.querySelector('#toc .progress i');
+  function spy(){
+    const y = window.scrollY + 90; let cur = 0;
+    targets.forEach((t, j) => { if(t && t.getBoundingClientRect().top + window.scrollY <= y) cur = j; });
+    links.forEach((l, j) => l.classList.toggle('active', j === cur));
+    const d = document.documentElement;
+    bar.style.width = (100 * window.scrollY / Math.max(1, d.scrollHeight - d.clientHeight)) + '%';
+  }
+  window.addEventListener('scroll', spy, {passive: true}); spy();
+})();
+
+document.getElementById('dict-toggle').addEventListener('click', () => document.getElementById('dict').classList.toggle('open'));
+document.addEventListener('keydown', e => { if(e.key === 'Escape') document.getElementById('dict').classList.remove('open'); });
+</script>
+</body>
+</html>
