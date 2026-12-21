@@ -15,21 +15,19 @@ make challenge
 ```
 
 `make challenge` automatically builds the headless binary (no GUI packages
-needed), asks for the path to your `pbrain` binary, plays 20 paired openings
-(40 games) from `books/balanced.txt` at 500 ms/move, and saves the log to
-`challenge-results.jsonl`.
+needed), downloads our strongest network (**Raijin**, 109 MB `GMN7`, cached in
+`nets/raijin.bin`), asks for the path to your `pbrain` binary, plays 20 paired
+openings (40 games) from `books/balanced.txt` at 500 ms/move, and saves the log
+to `challenge-results.jsonl`.
 
-You can also pass arguments directly without prompts:
+You can also pick a difficulty level or pass arguments without prompts:
 
 ```sh
+make challenge LEVEL=raijin      # strongest (default, downloads 109 MB GMN7)
+make challenge LEVEL=kitsune     # embedded GMN4 network (offline)
+make challenge LEVEL=handcrafted # classical handcrafted heuristic (offline)
 make challenge OPPONENT="/path/to/your_pbrain" CHALLENGER="my-ai" PAIRS=20 TIME=500
 ```
-
-All default neural networks (**Kitsune**, **Spark**, **Tengu**) are embedded in
-the binary. To face **Raijin** (`+33 ±18 Elo` stronger), download
-`nn-gmn7-d64-k32-h128.bin` from the
-[`v0.6-r5-r6-nets`](https://github.com/Bombatomica64/gomoku/releases/tag/v0.6-r5-r6-nets)
-release and run `GOMOKU_NN=/path/to/nn-gmn7-d64-k32-h128.bin make challenge`.
 
 ## 2. Add a minimal Gomocup (`pbrain`) stdin/stdout loop to your engine
 

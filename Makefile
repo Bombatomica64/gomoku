@@ -21,12 +21,30 @@ re: fclean all
 test:
 	$(CARGO) test --release
 
+RAIJIN_URL := https://github.com/Bombatomica64/gomoku/releases/download/v0.6-r5-r6-nets/nn-gmn7-d64-k32-h128.bin
+RAIJIN_BIN := nets/raijin.bin
+
 challenge:
 	@if [ ! -x "$(NAME)" ] && [ ! -x "$(TARGET)" ]; then \
 		echo "Building headless Gomoku binary (no GUI deps needed)..."; \
 		$(CARGO) build --release --no-default-features; \
 	fi
-	@opp="$(OPPONENT)"; \
+	@level="$(LEVEL)"; level=$${level:-raijin}; \
+	nn_env=""; ours_p="nn=1"; ours_name="ours-$$level"; \
+	if [ "$$level" = "handcrafted" ]; then \
+		ours_p="nn=0"; \
+	elif [ "$$level" = "raijin" ] && [ -z "$$GOMOKU_NN" ]; then \
+		if [ ! -f "$(RAIJIN_BIN)" ]; then \
+			echo "Downloading Raijin (109 MB GMN7 weights) to $(RAIJIN_BIN)..."; \
+			if ! curl -fL --progress-bar "$(RAIJIN_URL)" -o "$(RAIJIN_BIN).tmp" || ! mv "$(RAIJIN_BIN).tmp" "$(RAIJIN_BIN)"; then \
+				rm -f "$(RAIJIN_BIN).tmp"; \
+				echo "Download failed; falling back to embedded Kitsune."; \
+				ours_name="ours-kitsune"; \
+			fi; \
+		fi; \
+		if [ -f "$(RAIJIN_BIN)" ]; then nn_env="$(RAIJIN_BIN)"; fi; \
+	fi; \
+	opp="$(OPPONENT)"; \
 	if [ -z "$$opp" ]; then \
 		printf "Path/command to opponent pbrain binary: "; \
 		read -r opp; \
@@ -59,9 +77,12 @@ challenge:
 	elif [ -z "$$time_ms" ]; then \
 		time_ms=500; \
 	fi; \
+	if [ -n "$$nn_env" ]; then export GOMOKU_NN="$$nn_env"; fi; \
 	python3 tools/ladder/challenge.py \
 		--opponent "$$opp" \
 		--name "$$name" \
+		--ours-name "$$ours_name" \
+		--ours-p "$$ours_p" \
 		--pairs "$$pairs" \
 		--time "$$time_ms" \
 		--out challenge-results.jsonl
